@@ -43,6 +43,7 @@ private:
 		TFunction<void()> Action;
 	};
 	void BuildBenchmarkSequence();
+	void BuildVoxelRTABSequence();
 
 	UPROPERTY()
 	TObjectPtr<UStaticMesh> CubeMesh;

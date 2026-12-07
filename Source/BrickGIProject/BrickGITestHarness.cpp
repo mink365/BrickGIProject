@@ -90,9 +90,15 @@ void ABrickGITestHarness::BeginPlay()
 		UE_LOG(LogBrickGIBench, Display, TEXT("Detected persistent L_BrickGI_Test level actors; skipping procedural duplication."));
 	}
 
-	bBenchEnabled = FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
+	const bool bABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIABTest"));
+	bBenchEnabled = bABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
 	if (bBenchEnabled)
 	{
+		if (bABTest)
+		{
+			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_AB"), FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
 		FActorSpawnParameters SpawnParams;
 		SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 		BenchCamera = GetWorld()->SpawnActor<ACameraActor>(ACameraActor::StaticClass(), FVector(-300.0, 0.0, 190.0), FRotator(-4.0, 0.0, 0.0), SpawnParams);
@@ -107,8 +113,16 @@ void ABrickGITestHarness::BeginPlay()
 			PC->bShowMouseCursor = false;
 		}
 
-		UE_LOG(LogBrickGIBench, Display, TEXT("BrickGI Automated Benchmark ENABLED (%s). Output: %s"), *FeatureLevelTag, *BenchOutputDir);
-		BuildBenchmarkSequence();
+		UE_LOG(LogBrickGIBench, Display, TEXT("BrickGI Automated %s ENABLED (%s). Output: %s"),
+			bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark"), *FeatureLevelTag, *BenchOutputDir);
+		if (bABTest)
+		{
+			BuildVoxelRTABSequence();
+		}
+		else
+		{
+			BuildBenchmarkSequence();
+		}
 		CurrentStepIndex = 0;
 		StepFrameCounter = 0;
 	}
@@ -540,6 +554,142 @@ void ABrickGITestHarness::BuildBenchmarkSequence()
 	{
 		ExecCmd(TEXT("BrickGI.DumpStats"));
 		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_BENCHMARK_COMPLETE (%s) ==="), *FeatureLevelTag);
+		FPlatformMisc::RequestExit(false);
+	});
+}
+
+void ABrickGITestHarness::BuildVoxelRTABSequence()
+{
+	BenchSteps.Reset();
+
+	auto AddStep = [this](const FString& Name, int32 WaitFrames, TFunction<void()> Action)
+	{
+		BenchSteps.Add({ Name, WaitFrames, MoveTemp(Action) });
+	};
+
+	// Warmup & full voxelization on Zone 1 (populates both legacy OpacityAtlas AND VoxelRT 256KB BrickVoxelBitMask)
+	AddStep(TEXT("AB_Warmup"), 65, [this]()
+	{
+		ConfigureCamera(FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), 82.0f);
+		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), 0);
+		SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 32);
+		SetCVarInt(TEXT("r.BrickGI.RadiosityRays"), 16);
+	});
+
+	AddStep(TEXT("AB_DumpStats"), 6, [this]() { ExecCmd(TEXT("BrickGI.DumpStats")); });
+
+	// ---- CONDITION 1: ZONE 1 STANDARD LOAD (32 Bricks, 16 RadRays, QuarterRate=1) ----
+	for (int32 Opt = 0; Opt <= 1; ++Opt)
+	{
+		AddStep(FString::Printf(TEXT("AB_Z1_Std_Opt%d_Prep"), Opt), 20, [this, Opt]()
+		{
+			SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), Opt);
+			SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 32);
+			SetCVarInt(TEXT("r.BrickGI.RadiosityRays"), 16);
+			SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		});
+		for (int32 s = 1; s <= 3; ++s)
+		{
+			AddStep(FString::Printf(TEXT("AB_Z1_Std_Opt%d_Prof%d"), Opt, s), 6, [this, Opt, s]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== AB_MARKER: Z1_STD_OPT%d_S%d ==="), Opt, s);
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+		AddStep(FString::Printf(TEXT("AB_Z1_Opt%d_CapFinal"), Opt), 4, [this, Opt]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("AB_Z1_Opt%d_Final"), Opt));
+		});
+		AddStep(FString::Printf(TEXT("AB_Z1_Opt%d_Indir"), Opt), 10, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+		AddStep(FString::Printf(TEXT("AB_Z1_Opt%d_CapIndir"), Opt), 4, [this, Opt]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("AB_Z1_Opt%d_Indirect"), Opt));
+		});
+		AddStep(FString::Printf(TEXT("AB_Z1_Opt%d_Heat"), Opt), 8, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 6); });
+		AddStep(FString::Printf(TEXT("AB_Z1_Opt%d_CapHeat"), Opt), 4, [this, Opt]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("AB_Z1_Opt%d_ItersHeatmap"), Opt));
+		});
+		AddStep(FString::Printf(TEXT("AB_Z1_Opt%d_ExitHeat"), Opt), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	// ---- CONDITION 2: ZONE 1 HIGH-RAY STRESS (64 Bricks, 32 RadRays, FullRate=0 -> ~450K rays/frame!) ----
+	for (int32 Opt = 0; Opt <= 1; ++Opt)
+	{
+		AddStep(FString::Printf(TEXT("AB_Z1_Stress_Opt%d_Prep"), Opt), 14, [this, Opt]()
+		{
+			SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), Opt);
+			SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 64);
+			SetCVarInt(TEXT("r.BrickGI.RadiosityRays"), 32);
+			SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 0);
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		});
+		for (int32 s = 1; s <= 3; ++s)
+		{
+			AddStep(FString::Printf(TEXT("AB_Z1_Stress_Opt%d_Prof%d"), Opt, s), 6, [this, Opt, s]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== AB_MARKER: Z1_STRESS_OPT%d_S%d ==="), Opt, s);
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+	}
+
+	// ---- CONDITION 3: ZONE 4 CORRIDOR HIGH-RAY STRESS (Deep multi-pillar + open sky rays) ----
+	AddStep(TEXT("AB_Z4_Move"), 16, [this]()
+	{
+		ConfigureCamera(FVector(920, 1420, 175), FRotator(-4.0f, 0.0f, 0.0f), 78.0f);
+	});
+	for (int32 Opt = 0; Opt <= 1; ++Opt)
+	{
+		AddStep(FString::Printf(TEXT("AB_Z4_Stress_Opt%d_Prep"), Opt), 14, [this, Opt]()
+		{
+			SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), Opt);
+			SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 64);
+			SetCVarInt(TEXT("r.BrickGI.RadiosityRays"), 32);
+			SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 0);
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		});
+		for (int32 s = 1; s <= 3; ++s)
+		{
+			AddStep(FString::Printf(TEXT("AB_Z4_Stress_Opt%d_Prof%d"), Opt, s), 6, [this, Opt, s]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== AB_MARKER: Z4_STRESS_OPT%d_S%d ==="), Opt, s);
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+		AddStep(FString::Printf(TEXT("AB_Z4_Opt%d_CapFinal"), Opt), 4, [this, Opt]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("AB_Z4_Opt%d_Final"), Opt));
+		});
+		AddStep(FString::Printf(TEXT("AB_Z4_Opt%d_Heat"), Opt), 8, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 6); });
+		AddStep(FString::Printf(TEXT("AB_Z4_Opt%d_CapHeat"), Opt), 4, [this, Opt]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("AB_Z4_Opt%d_ItersHeatmap"), Opt));
+		});
+		AddStep(FString::Printf(TEXT("AB_Z4_Opt%d_ExitHeat"), Opt), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	// ---- SANITY: ZONE 2 0.5m THIN-WALL ANTI-LEAK WITH OPT=1 ----
+	AddStep(TEXT("AB_Z2_Opt1_Prep"), 18, [this]()
+	{
+		ConfigureCamera(FVector(180, 1400, 180), FRotator(-6.0f, 180.0f, 0.0f), 82.0f);
+		SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), 1);
+		SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 32);
+		SetCVarInt(TEXT("r.BrickGI.RadiosityRays"), 16);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+	});
+	AddStep(TEXT("AB_Z2_Opt1_Cap"), 4, [this]() { RequestBenchScreenshot(TEXT("AB_Z2_Opt1_AntiLeak")); });
+
+	AddStep(TEXT("AB_Finish"), 6, [this]()
+	{
+		ExecCmd(TEXT("BrickGI.DumpStats"));
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_AB_COMPLETE (%s) ==="), *FeatureLevelTag);
 		FPlatformMisc::RequestExit(false);
 	});
 }
