@@ -1,0 +1,595 @@
+#include "BrickGITestHarness.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/PointLightComponent.h"
+#include "Components/SkyLightComponent.h"
+#include "Components/SpotLightComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/PointLight.h"
+#include "Engine/SkyLight.h"
+#include "Engine/SpotLight.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshActor.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
+#include "GameFramework/PlayerController.h"
+#include "HAL/IConsoleManager.h"
+#include "HAL/PlatformFileManager.h"
+#include "Kismet/GameplayStatics.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Paths.h"
+#include "RHI.h"
+#include "UnrealClient.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogBrickGIBench, Log, All);
+
+ABrickGITestHarness::ABrickGITestHarness()
+{
+	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.bStartWithTickEnabled = true;
+
+	USceneComponent* Root = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+	SetRootComponent(Root);
+}
+
+void ABrickGITestHarness::BeginPlay()
+{
+	Super::BeginPlay();
+
+	CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+	BaseShapeMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+
+	if (GMaxRHIFeatureLevel <= ERHIFeatureLevel::ES3_1)
+	{
+		FeatureLevelTag = TEXT("MobileES31");
+	}
+	else if (GMaxRHIFeatureLevel == ERHIFeatureLevel::SM5)
+	{
+		FeatureLevelTag = TEXT("DesktopSM5");
+	}
+	else
+	{
+		FeatureLevelTag = TEXT("DesktopSM6");
+	}
+
+	BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_Bench"), FeatureLevelTag);
+	IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+
+	// Reuse persistent level actors if L_BrickGI_Test.umap is loaded; otherwise spawn procedurally
+	bool bHasPersistentScene = false;
+	for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
+	{
+		AStaticMeshActor* SMA = *It;
+		if (!SMA)
+		{
+			continue;
+		}
+		if (SMA->Tags.Contains(FName(TEXT("Z1_Floor"))))
+		{
+			bHasPersistentScene = true;
+		}
+		if (SMA->Tags.Contains(FName(TEXT("Z3_DynamicColorWall"))))
+		{
+			DynamicColorWallComp = SMA->GetStaticMeshComponent();
+		}
+		else if (SMA->Tags.Contains(FName(TEXT("Z3_DynamicOccluder"))))
+		{
+			DynamicOccluderComp = SMA->GetStaticMeshComponent();
+		}
+	}
+
+	if (!bHasPersistentScene)
+	{
+		BuildTestScene();
+	}
+	else
+	{
+		UE_LOG(LogBrickGIBench, Display, TEXT("Detected persistent L_BrickGI_Test level actors; skipping procedural duplication."));
+	}
+
+	bBenchEnabled = FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
+	if (bBenchEnabled)
+	{
+		FActorSpawnParameters SpawnParams;
+		SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		BenchCamera = GetWorld()->SpawnActor<ACameraActor>(ACameraActor::StaticClass(), FVector(-300.0, 0.0, 190.0), FRotator(-4.0, 0.0, 0.0), SpawnParams);
+		if (BenchCamera)
+		{
+			BenchCamera->GetCameraComponent()->bConstrainAspectRatio = false;
+			BenchCamera->GetCameraComponent()->FieldOfView = 80.0f;
+		}
+		if (APlayerController* PC = UGameplayStatics::GetPlayerController(GetWorld(), 0))
+		{
+			PC->SetViewTarget(BenchCamera);
+			PC->bShowMouseCursor = false;
+		}
+
+		UE_LOG(LogBrickGIBench, Display, TEXT("BrickGI Automated Benchmark ENABLED (%s). Output: %s"), *FeatureLevelTag, *BenchOutputDir);
+		BuildBenchmarkSequence();
+		CurrentStepIndex = 0;
+		StepFrameCounter = 0;
+	}
+}
+
+UStaticMeshComponent* ABrickGITestHarness::SpawnBox(
+	const FString& Label,
+	const FVector& CenterCm,
+	const FVector& SizeCm,
+	const FLinearColor& Color,
+	bool bMovable,
+	const FLinearColor& Emissive)
+{
+	UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(this, *Label);
+	Comp->SetStaticMesh(CubeMesh);
+	Comp->SetMobility(bMovable ? EComponentMobility::Movable : EComponentMobility::Static);
+	Comp->SetWorldLocation(CenterCm);
+	// /Engine/BasicShapes/Cube is 100x100x100 cm at scale 1
+	Comp->SetWorldScale3D(SizeCm / 100.0);
+	Comp->SetCastShadow(true);
+
+	if (BaseShapeMat)
+	{
+		UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(BaseShapeMat, this);
+		MID->SetVectorParameterValue(TEXT("Color"), Color);
+		MID->SetScalarParameterValue(TEXT("Roughness"), 0.92f);
+		if (!Emissive.IsAlmostBlack())
+		{
+			MID->SetVectorParameterValue(TEXT("EmissiveColor"), Emissive);
+		}
+		Comp->SetMaterial(0, MID);
+	}
+
+	Comp->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepWorldTransform);
+	Comp->RegisterComponent();
+	return Comp;
+}
+
+void ABrickGITestHarness::BuildTestScene()
+{
+	FActorSpawnParameters SpawnParams;
+	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+	// =========================================================================
+	// Global Lighting: Angled Sunlight (+X, -Y, -Z) + Subtle Cool Sky Ambient
+	// Calibrated for AutoExposure=False (fixed EV100=0): Dir=4.2, Candelas=18..35
+	// =========================================================================
+	if (ADirectionalLight* Sun = GetWorld()->SpawnActor<ADirectionalLight>(ADirectionalLight::StaticClass(), FVector(0, 0, 1000), FRotator(-48.0f, -24.0f, 0.0f), SpawnParams))
+	{
+		UDirectionalLightComponent* SunComp = Cast<UDirectionalLightComponent>(Sun->GetLightComponent());
+		if (SunComp)
+		{
+			SunComp->SetMobility(EComponentMobility::Movable);
+			SunComp->SetIntensity(4.5f);
+			SunComp->SetLightColor(FLinearColor(1.0f, 0.95f, 0.86f));
+			SunComp->SetCastShadows(true);
+			SunComp->DynamicShadowDistanceMovableLight = 8000.0f;
+			SunComp->DynamicShadowCascades = 3;
+		}
+	}
+
+	if (ASkyLight* Sky = GetWorld()->SpawnActor<ASkyLight>(ASkyLight::StaticClass(), FVector(0, 0, 1200), FRotator::ZeroRotator, SpawnParams))
+	{
+		USkyLightComponent* SkyComp = Sky->GetLightComponent();
+		if (SkyComp)
+		{
+			SkyComp->SetMobility(EComponentMobility::Movable);
+			SkyComp->SetIntensity(0.05f);
+			SkyComp->SetLightColor(FLinearColor(0.55f, 0.72f, 1.0f));
+			SkyComp->SetCastShadows(false);
+		}
+	}
+
+	// Ground plane connecting all 4 zones
+	SpawnBox(TEXT("GlobalGround"), FVector(700, 700, -50), FVector(5000, 5000, 100), FLinearColor(0.28f, 0.30f, 0.32f));
+
+	// =========================================================================
+	// ZONE 1: Cornell Color Bleed Chamber (Centered at X=0, Y=0, Z=0..450)
+	// Open front (-X) + large skylight (X=-450..+80) so angled sun brightly hits
+	// the Left Red Wall (Y=-425) & Floor, while a calibrated SpotLight hits the
+	// Right Green Wall (Y=+425). White ceiling & shadowed cube faces receive
+	// vivid, unmistakable Red/Green indirect color bleeding!
+	// =========================================================================
+	const FLinearColor WhiteWall(0.84f, 0.84f, 0.82f);
+	const FLinearColor RedWall(0.92f, 0.05f, 0.04f);
+	const FLinearColor GreenWall(0.05f, 0.86f, 0.09f);
+
+	SpawnBox(TEXT("Z1_Floor"),      FVector(0, 0, -25),       FVector(900, 900, 50),  WhiteWall);
+	// Rear half ceiling (X = +50..+450) in pure indirect shadow to showcase rich Red/Green color bounce!
+	SpawnBox(TEXT("Z1_Ceiling"),    FVector(250, 0, 475),     FVector(400, 900, 50),  WhiteWall);
+	SpawnBox(TEXT("Z1_BackWall"),   FVector(425, 0, 225),     FVector(50, 900, 500),  WhiteWall);
+	SpawnBox(TEXT("Z1_LeftRed"),    FVector(0, -425, 225),    FVector(900, 50, 500),  RedWall);
+	SpawnBox(TEXT("Z1_RightGreen"), FVector(0, 425, 225),     FVector(900, 50, 500),  GreenWall);
+
+	// Two neutral white interior cubes inside the chamber
+	SpawnBox(TEXT("Z1_CubeLeft"),   FVector(140, -165, 100),  FVector(140, 140, 200), WhiteWall);
+	SpawnBox(TEXT("Z1_CubeRight"),  FVector(170, 165, 75),    FVector(140, 140, 150), WhiteWall);
+
+	// Calibrated symmetric SpotLights hitting Left Red Wall & Right Green Wall -> vivid Red/Green bounce!
+	if (ASpotLight* RedSpot = GetWorld()->SpawnActor<ASpotLight>(ASpotLight::StaticClass(), FVector(80, 0, 290), FRotator(-14.0f, -66.0f, 0.0f), SpawnParams))
+	{
+		if (USpotLightComponent* SpotComp = Cast<USpotLightComponent>(RedSpot->GetLightComponent()))
+		{
+			SpotComp->SetMobility(EComponentMobility::Movable);
+			SpotComp->SetIntensityUnits(ELightUnits::Candelas);
+			SpotComp->SetIntensity(55.0f);
+			SpotComp->SetAttenuationRadius(1100.0f);
+			SpotComp->SetOuterConeAngle(62.0f);
+			SpotComp->SetInnerConeAngle(36.0f);
+			SpotComp->SetLightColor(FLinearColor(1.0f, 0.98f, 0.94f));
+			SpotComp->SetCastShadows(true);
+		}
+	}
+
+	if (ASpotLight* GreenSpot = GetWorld()->SpawnActor<ASpotLight>(ASpotLight::StaticClass(), FVector(80, 0, 290), FRotator(-14.0f, 66.0f, 0.0f), SpawnParams))
+	{
+		if (USpotLightComponent* SpotComp = Cast<USpotLightComponent>(GreenSpot->GetLightComponent()))
+		{
+			SpotComp->SetMobility(EComponentMobility::Movable);
+			SpotComp->SetIntensityUnits(ELightUnits::Candelas);
+			SpotComp->SetIntensity(55.0f);
+			SpotComp->SetAttenuationRadius(1100.0f);
+			SpotComp->SetOuterConeAngle(62.0f);
+			SpotComp->SetInnerConeAngle(36.0f);
+			SpotComp->SetLightColor(FLinearColor(1.0f, 0.98f, 0.94f));
+			SpotComp->SetCastShadows(true);
+		}
+	}
+
+	// =========================================================================
+	// ZONE 2: Thin-Wall (0.5m = 50cm) Anti-Leak Chamber (Centered at X=0, Y=1400)
+	// Sunlit exterior hits the 50cm thin wall at X=[-350,-300]; interior MUST stay dark!
+	// =========================================================================
+	const FVector Z2(0, 1400, 0);
+	SpawnBox(TEXT("Z2_Floor"),       Z2 + FVector(0, 0, -25),     FVector(800, 800, 50),  WhiteWall);
+	SpawnBox(TEXT("Z2_Ceiling"),     Z2 + FVector(0, 0, 425),     FVector(800, 800, 50),  WhiteWall);
+	// EXACT 50cm (0.5m = 1 Voxel, X in [-350, -300]) thin sunlit partition wall, sealed to floor/ceiling!
+	SpawnBox(TEXT("Z2_ThinWall"),    Z2 + FVector(-325, 0, 200),  FVector(50, 800, 500),  WhiteWall);
+	SpawnBox(TEXT("Z2_BackWall"),    Z2 + FVector(325, 0, 200),   FVector(50, 800, 500),  WhiteWall);
+	SpawnBox(TEXT("Z2_SideWallL"),   Z2 + FVector(0, -325, 200),  FVector(800, 50, 500),  WhiteWall);
+	SpawnBox(TEXT("Z2_SideWallR"),   Z2 + FVector(0, 325, 200),   FVector(800, 50, 500),  WhiteWall);
+	// Bright red/orange exterior floor & sun-blasted reflector right outside the 0.5m thin wall
+	SpawnBox(TEXT("Z2_ExteriorSun"), Z2 + FVector(-520, 0, 25),   FVector(350, 700, 50),  FLinearColor(0.95f, 0.35f, 0.05f));
+	// Small interior reference pillar inside the dark room
+	SpawnBox(TEXT("Z2_InnerBox"),    Z2 + FVector(-80, 100, 75),  FVector(100, 100, 150), WhiteWall);
+
+	// Very dim cool interior reference point light on the far side so geometry silhouette is readable
+	if (APointLight* DimBulb = GetWorld()->SpawnActor<APointLight>(APointLight::StaticClass(), Z2 + FVector(210, 0, 310), FRotator::ZeroRotator, SpawnParams))
+	{
+		if (UPointLightComponent* PL = Cast<UPointLightComponent>(DimBulb->GetLightComponent()))
+		{
+			PL->SetMobility(EComponentMobility::Movable);
+			PL->SetIntensityUnits(ELightUnits::Candelas);
+			PL->SetIntensity(1.2f);
+			PL->SetAttenuationRadius(520.0f);
+			PL->SetLightColor(FLinearColor(0.35f, 0.58f, 1.0f));
+			PL->SetCastShadows(true);
+		}
+	}
+
+	// =========================================================================
+	// ZONE 3: Dynamic Moving Object & Sliding Colored Wall (Centered at X=1400, Y=0)
+	// =========================================================================
+	const FVector Z3(1400, 0, 0);
+	SpawnBox(TEXT("Z3_Floor"),     Z3 + FVector(0, 0, -25),     FVector(800, 800, 50),  WhiteWall);
+	SpawnBox(TEXT("Z3_Ceiling"),   Z3 + FVector(160, 0, 425),   FVector(480, 800, 50),  WhiteWall);
+	SpawnBox(TEXT("Z3_BackWall"),  Z3 + FVector(375, 0, 200),   FVector(50, 800, 450),  WhiteWall);
+	SpawnBox(TEXT("Z3_SideWallR"), Z3 + FVector(0, 375, 200),   FVector(800, 50, 450),  WhiteWall);
+	SpawnBox(TEXT("Z3_SideWallL"), Z3 + FVector(0, -375, 200),  FVector(800, 50, 450),  WhiteWall);
+
+	// Dynamic sliding vivid orange bounce wall + moving blue occluder block
+	DynamicColorWallComp = SpawnBox(TEXT("Z3_DynamicColorWall"), Z3 + FVector(60, -240, 170), FVector(280, 50, 320), FLinearColor(0.95f, 0.36f, 0.03f), true);
+	DynamicOccluderComp  = SpawnBox(TEXT("Z3_DynamicOccluder"),  Z3 + FVector(140, 140, 125), FVector(120, 120, 250), FLinearColor(0.12f, 0.52f, 0.95f), true);
+
+	if (APointLight* DynLight = GetWorld()->SpawnActor<APointLight>(APointLight::StaticClass(), Z3 + FVector(-20, -40, 260), FRotator::ZeroRotator, SpawnParams))
+	{
+		DynamicLightComp = Cast<UPointLightComponent>(DynLight->GetLightComponent());
+		if (DynamicLightComp)
+		{
+			DynamicLightComp->SetMobility(EComponentMobility::Movable);
+			DynamicLightComp->SetIntensityUnits(ELightUnits::Candelas);
+			DynamicLightComp->SetIntensity(20.0f);
+			DynamicLightComp->SetAttenuationRadius(880.0f);
+			DynamicLightComp->SetLightColor(FLinearColor(1.0f, 0.95f, 0.85f));
+			DynamicLightComp->SetCastShadows(true);
+		}
+	}
+
+	// =========================================================================
+	// ZONE 4: Multi-Pillar Corridor (Centered at X=1400, Y=1400)
+	// Sun comes from +Y toward -Y -> pillars on +Y side, sandstone wall on -Y side!
+	// Tests PLANE_WEIGHTING Screen Probe upsampling & corner anti-bleeding
+	// =========================================================================
+	const FVector Z4(1400, 1400, 0);
+	SpawnBox(TEXT("Z4_Floor"),     Z4 + FVector(0, 0, -25),     FVector(1200, 550, 50), WhiteWall);
+	SpawnBox(TEXT("Z4_Ceiling"),   Z4 + FVector(0, 0, 425),     FVector(1200, 550, 50), WhiteWall);
+	SpawnBox(TEXT("Z4_SolidWall"), Z4 + FVector(0, -250, 200),  FVector(1200, 50, 450), FLinearColor(0.88f, 0.68f, 0.42f));
+	SpawnBox(TEXT("Z4_EndWall"),   Z4 + FVector(575, 0, 200),   FVector(50, 550, 450),  FLinearColor(0.20f, 0.50f, 0.88f));
+	// 4 sunlit corridor pillars along +Y = +210 facing the incoming sun
+	for (int32 i = 0; i < 4; ++i)
+	{
+		const double PX = -360.0 + i * 240.0;
+		SpawnBox(FString::Printf(TEXT("Z4_Pillar_%d"), i), Z4 + FVector(PX, 210, 200), FVector(70, 70, 420), WhiteWall);
+	}
+	// Exterior warm sunlit bounce deck on +Y side outside corridor openings
+	SpawnBox(TEXT("Z4_SunDeck"),   Z4 + FVector(0, 480, -25),   FVector(1200, 420, 50), FLinearColor(0.92f, 0.68f, 0.30f));
+
+	UE_LOG(LogBrickGIBench, Display, TEXT("Built 4-zone BrickGI test scene (Cornell, 0.5m ThinWall, Dynamic, Multi-Pillar Corridor)."));
+}
+
+void ABrickGITestHarness::ConfigureCamera(const FVector& Location, const FRotator& Rotation, float FOV)
+{
+	if (!BenchCamera)
+	{
+		return;
+	}
+	BenchCamera->SetActorLocationAndRotation(Location, Rotation);
+	BenchCamera->GetCameraComponent()->FieldOfView = FOV;
+	if (APlayerController* PC = UGameplayStatics::GetPlayerController(GetWorld(), 0))
+	{
+		PC->SetViewTarget(BenchCamera);
+	}
+}
+
+void ABrickGITestHarness::SetCVarInt(const TCHAR* Name, int32 Value)
+{
+	if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
+	{
+		Var->Set(Value, ECVF_SetByCode);
+	}
+}
+
+void ABrickGITestHarness::ExecCmd(const FString& Cmd)
+{
+	if (UWorld* World = GetWorld())
+	{
+		if (APlayerController* PC = UGameplayStatics::GetPlayerController(World, 0))
+		{
+			PC->ConsoleCommand(Cmd, true);
+		}
+		else if (GEngine)
+		{
+			GEngine->Exec(World, *Cmd);
+		}
+	}
+}
+
+void ABrickGITestHarness::RequestBenchScreenshot(const FString& Name)
+{
+	const FString FullPath = FPaths::Combine(BenchOutputDir, Name + TEXT(".png"));
+	FScreenshotRequest::RequestScreenshot(FullPath, false, false);
+	UE_LOG(LogBrickGIBench, Display, TEXT("Requested screenshot: %s"), *FullPath);
+}
+
+void ABrickGITestHarness::BuildBenchmarkSequence()
+{
+	BenchSteps.Reset();
+
+	auto AddStep = [this](const FString& Name, int32 WaitFrames, TFunction<void()> Action)
+	{
+		BenchSteps.Add({ Name, WaitFrames, MoveTemp(Action) });
+	};
+
+	// Warmup at Zone 1 (Cornell Chamber) with Radiosity=0 first so 02_RadOff measures pure 1-bounce cleanly!
+	AddStep(TEXT("Warmup_Zone1"), 45, [this]()
+	{
+		ConfigureCamera(FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), 82.0f);
+		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 0);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+	});
+
+	// --- ZONE 1: CORNELL COLOR BLEED + STEADY-STATE GPU PROFILE ---
+	AddStep(TEXT("Z1_DumpStats"), 8, [this]()
+	{
+		ExecCmd(TEXT("BrickGI.DumpStats"));
+	});
+
+	AddStep(TEXT("Z1_DirectOnly"), 14, [this]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 4);
+	});
+	AddStep(TEXT("Z1_Cap_DirectOnly"), 6, [this]() { RequestBenchScreenshot(TEXT("01_Z1_Cornell_DirectOnly")); });
+
+	AddStep(TEXT("Z1_BrickGI_RadOff"), 20, [this]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 0);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+	});
+	AddStep(TEXT("Z1_Profile_RadOff"), 6, [this]()
+	{
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== PROFILE_MARKER: STEADY_STATE_RADIOSITY_OFF_QUARTER_RATE ==="));
+		ExecCmd(TEXT("ProfileGPU"));
+		RequestBenchScreenshot(TEXT("02_Z1_Cornell_BrickGI_RadOff"));
+	});
+
+	AddStep(TEXT("Z1_BrickGI_RadOn"), 55, [this]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+	});
+	AddStep(TEXT("Z1_Profile_RadOn"), 3, [this]()
+	{
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== PROFILE_MARKER: STEADY_STATE_RADIOSITY_ON_QUARTER_RATE ==="));
+		ExecCmd(TEXT("ProfileGPU"));
+		RequestBenchScreenshot(TEXT("03_Z1_Cornell_BrickGI_RadOn"));
+	});
+	AddStep(TEXT("Z1_Cap_RadOn_T3"), 3, [this]() { RequestBenchScreenshot(TEXT("03b_Z1_Cornell_BrickGI_RadOn_T3")); });
+	AddStep(TEXT("Z1_Cap_RadOn_T6"), 4, [this]() { RequestBenchScreenshot(TEXT("03c_Z1_Cornell_BrickGI_RadOn_T6")); });
+
+	// Long-horizon convergence check (+45 frames -> proves Radiosity converges monotonically, never explodes/drifts!)
+	AddStep(TEXT("Z1_LongHorizonWait"), 45, [this]() {});
+	AddStep(TEXT("Z1_Cap_RadOn_LongHorizon"), 4, [this]() { RequestBenchScreenshot(TEXT("03d_Z1_Cornell_RadOn_T55")); });
+
+	AddStep(TEXT("Z1_FullRate_Prep"), 14, [this]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 0);
+	});
+	AddStep(TEXT("Z1_Profile_FullRate"), 6, [this]()
+	{
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== PROFILE_MARKER: STEADY_STATE_RADIOSITY_ON_FULL_RATE ==="));
+		ExecCmd(TEXT("ProfileGPU"));
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+	});
+
+	// Pure Indirect-Only (DebugView 1) 8 consecutive frames across 2 complete 4-frame QuarterRate cycles!
+	AddStep(TEXT("Z1_IndirectOnly"), 16, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+	AddStep(TEXT("Z1_Cap_Indir_T0"), 2, [this]() { RequestBenchScreenshot(TEXT("04_Z1_Cornell_IndirectOnly")); });
+	AddStep(TEXT("Z1_Cap_Indir_T1"), 2, [this]() { RequestBenchScreenshot(TEXT("04_Indir_T1")); });
+	AddStep(TEXT("Z1_Cap_Indir_T2"), 2, [this]() { RequestBenchScreenshot(TEXT("04_Indir_T2")); });
+	AddStep(TEXT("Z1_Cap_Indir_T3"), 2, [this]() { RequestBenchScreenshot(TEXT("04_Indir_T3")); });
+	AddStep(TEXT("Z1_Cap_Indir_T4"), 2, [this]() { RequestBenchScreenshot(TEXT("04_Indir_T4")); });
+	AddStep(TEXT("Z1_Cap_Indir_T5"), 2, [this]() { RequestBenchScreenshot(TEXT("04_Indir_T5")); });
+	AddStep(TEXT("Z1_Cap_Indir_T6"), 2, [this]() { RequestBenchScreenshot(TEXT("04_Indir_T6")); });
+	AddStep(TEXT("Z1_Cap_Indir_T7"), 3, [this]() { RequestBenchScreenshot(TEXT("04_Indir_T7")); });
+
+	AddStep(TEXT("Z1_Voxel6Face"), 10, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 2); });
+	AddStep(TEXT("Z1_Cap_Voxel6Face"), 5, [this]() { RequestBenchScreenshot(TEXT("05_Z1_Cornell_Voxel6FaceDebug")); });
+
+	AddStep(TEXT("Z1_VoxelNormals"), 8, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 5); });
+	AddStep(TEXT("Z1_Cap_VoxelNormals"), 5, [this]() { RequestBenchScreenshot(TEXT("05b_Z1_Cornell_VoxelNormals")); });
+
+	AddStep(TEXT("Z1_ScreenProbes"), 10, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 3); });
+	AddStep(TEXT("Z1_Cap_ScreenProbes"), 5, [this]() { RequestBenchScreenshot(TEXT("06_Z1_Cornell_ScreenProbes")); });
+
+	// Camera motion + disocclusion stability sweep inside Zone 1 (DebugView 0)
+	AddStep(TEXT("Z1_CamMotion_Start"), 10, [this]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		bAnimateCamMotion = true;
+		CamMotionFrame = 0;
+	});
+	AddStep(TEXT("Z1_CamMotion_CapMid"), 8, [this]() { RequestBenchScreenshot(TEXT("14a_CamMotion_Mid")); });
+	AddStep(TEXT("Z1_CamMotion_Stop"), 2, [this]()
+	{
+		bAnimateCamMotion = false;
+		RequestBenchScreenshot(TEXT("14b_CamMotion_End"));
+	});
+	AddStep(TEXT("Z1_CamMotion_Settle"), 10, [this]() {});
+	AddStep(TEXT("Z1_CamMotion_CapSettled"), 4, [this]() { RequestBenchScreenshot(TEXT("14c_CamMotion_Settled")); });
+
+	// --- ZONE 2: THIN-WALL 0.5m ANTI-LEAK (Inside dark room looking at 0.5m sunlit wall) ---
+	AddStep(TEXT("Z2_MoveCam_Direct"), 18, [this]()
+	{
+		// Camera inside dark room at X=+180 looking straight at the 50cm thin wall at X=-300
+		ConfigureCamera(FVector(180, 1400, 180), FRotator(-6.0f, 180.0f, 0.0f), 82.0f);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 4);
+	});
+	AddStep(TEXT("Z2_Cap_Direct"), 6, [this]() { RequestBenchScreenshot(TEXT("07_Z2_ThinWall_DirectOnly")); });
+
+	AddStep(TEXT("Z2_BrickGI"), 18, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	AddStep(TEXT("Z2_Cap_BrickGI"), 6, [this]() { RequestBenchScreenshot(TEXT("08_Z2_ThinWall_BrickGI_AntiLeak")); });
+
+	AddStep(TEXT("Z2_IndirectOnly"), 12, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+	AddStep(TEXT("Z2_Cap_IndirectOnly"), 6, [this]() { RequestBenchScreenshot(TEXT("09_Z2_ThinWall_IndirectOnly")); });
+
+	// --- ZONE 3: DYNAMIC MOVING OBJECTS + LIVE RE-VOXELIZATION PROFILE ---
+	AddStep(TEXT("Z3_BeforeMove"), 22, [this]()
+	{
+		ConfigureCamera(FVector(1100, 0, 185), FRotator(-7.0f, 0.0f, 0.0f), 82.0f);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+	});
+	AddStep(TEXT("Z3_Cap_Before"), 5, [this]() { RequestBenchScreenshot(TEXT("10_Z3_Dynamic_BeforeMove")); });
+	AddStep(TEXT("Z3_Before_Indir"), 8, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+	AddStep(TEXT("Z3_Cap_Before_Indir"), 5, [this]() { RequestBenchScreenshot(TEXT("10b_Z3_Before_IndirectOnly")); SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+
+	AddStep(TEXT("Z3_AnimateAndProfile"), 12, [this]()
+	{
+		bAnimateDynamic = true;
+	});
+	AddStep(TEXT("Z3_Profile_DynamicActive"), 4, [this]()
+	{
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== PROFILE_MARKER: DYNAMIC_REVOXELIZE_ACTIVE ==="));
+		ExecCmd(TEXT("ProfileGPU"));
+	});
+	AddStep(TEXT("Z3_SettleAfterMove"), 26, [this]()
+	{
+		bAnimateDynamic = false;
+		if (DynamicColorWallComp)
+		{
+			DynamicColorWallComp->SetWorldLocation(FVector(1400 + 40, 240, 180));
+		}
+		if (DynamicOccluderComp)
+		{
+			DynamicOccluderComp->SetWorldLocation(FVector(1400 + 80, -140, 125));
+		}
+	});
+	AddStep(TEXT("Z3_Cap_After"), 5, [this]() { RequestBenchScreenshot(TEXT("11_Z3_Dynamic_AfterMove")); });
+	AddStep(TEXT("Z3_After_Indir"), 8, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+	AddStep(TEXT("Z3_Cap_After_Indir"), 5, [this]() { RequestBenchScreenshot(TEXT("11b_Z3_After_IndirectOnly")); SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+
+	// --- ZONE 4: MULTI-PILLAR CORRIDOR (PLANE_WEIGHTING Upsampling) ---
+	AddStep(TEXT("Z4_Direct"), 18, [this]()
+	{
+		ConfigureCamera(FVector(920, 1420, 175), FRotator(-4.0f, 0.0f, 0.0f), 78.0f);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 4);
+	});
+	AddStep(TEXT("Z4_Cap_Direct"), 6, [this]() { RequestBenchScreenshot(TEXT("12_Z4_Corridor_DirectOnly")); });
+
+	AddStep(TEXT("Z4_BrickGI"), 18, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	AddStep(TEXT("Z4_Cap_BrickGI"), 6, [this]() { RequestBenchScreenshot(TEXT("13_Z4_Corridor_BrickGI")); });
+
+	AddStep(TEXT("Z4_FinalStats_Exit"), 10, [this]()
+	{
+		ExecCmd(TEXT("BrickGI.DumpStats"));
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_BENCHMARK_COMPLETE (%s) ==="), *FeatureLevelTag);
+		FPlatformMisc::RequestExit(false);
+	});
+}
+
+void ABrickGITestHarness::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+
+	if (bAnimateCamMotion)
+	{
+		CamMotionFrame++;
+		const float Alpha = FMath::Clamp(float(CamMotionFrame) / 18.0f, 0.0f, 1.0f);
+		const FVector Loc = FMath::Lerp(FVector(-320, 0, 195), FVector(-170, 95, 205), Alpha);
+		const FRotator Rot = FMath::Lerp(FRotator(-6.0f, 0.0f, 0.0f), FRotator(-9.0f, -18.0f, 0.0f), Alpha);
+		ConfigureCamera(Loc, Rot, 82.0f);
+	}
+
+	if (bAnimateDynamic)
+	{
+		DynamicAnimTime += DeltaSeconds;
+		const double Offset = FMath::Sin(DynamicAnimTime * 5.0) * 180.0;
+		if (DynamicColorWallComp)
+		{
+			DynamicColorWallComp->SetWorldLocation(FVector(1440.0, -80.0 + Offset, 180.0));
+		}
+		if (DynamicOccluderComp)
+		{
+			DynamicOccluderComp->SetWorldLocation(FVector(1520.0, 80.0 - Offset, 125.0));
+		}
+	}
+
+	if (!bBenchEnabled || CurrentStepIndex < 0 || CurrentStepIndex >= BenchSteps.Num())
+	{
+		return;
+	}
+
+	if (StepFrameCounter == 0)
+	{
+		UE_LOG(LogBrickGIBench, Display, TEXT("[Bench Step %d/%d] %s"),
+			CurrentStepIndex + 1, BenchSteps.Num(), *BenchSteps[CurrentStepIndex].Name);
+		if (BenchSteps[CurrentStepIndex].Action)
+		{
+			BenchSteps[CurrentStepIndex].Action();
+		}
+	}
+
+	StepFrameCounter++;
+	if (StepFrameCounter >= BenchSteps[CurrentStepIndex].WaitFrames)
+	{
+		CurrentStepIndex++;
+		StepFrameCounter = 0;
+	}
+}

@@ -1,0 +1,36 @@
+# Unreal Engine 5 Build & Derived Artifacts
+Binaries/
+Build/
+DerivedDataCache/
+Intermediate/
+Saved/
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+Plugins/*/Saved/
+
+# UE5 Editor User / Developer Directories
+Content/Developers/
+Content/Collections/
+
+# IDE & Project Files
+.vs/
+.vscode/
+.idea/
+*.sln
+*.vcxproj
+*.vcxproj.*
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+*.code-workspace
+compile_commands.json
+
+# OS / Temporary Files
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+*.pdb
+*.dmp

@@ -1,0 +1,27 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "F:/DCProject/DCEngine",
+	"Category": "",
+	"Description": "UE 5.8.4 Mobile BrickGI Plugin Verification Project",
+	"Modules": [
+		{
+			"Name": "BrickGIProject",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "MobileBrickGI",
+			"Enabled": true
+		},
+		{
+			"Name": "PythonScriptPlugin",
+			"Enabled": true
+		},
+		{
+			"Name": "EditorScriptingUtilities",
+			"Enabled": true
+		}
+	]
+}
