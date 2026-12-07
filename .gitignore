@@ -34,3 +34,5 @@ Thumbs.db
 *.log
 *.pdb
 *.dmp
+__pycache__/
+*.pyc

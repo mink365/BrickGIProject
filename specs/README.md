@@ -11,7 +11,8 @@
 | **001** | **MobileBrickGI（UE 5.8.4 移动端纯动态体素全局光照插件）** | `Implemented & Verified` | UE 5.8.4 (`ES3_1` + `SM6`) | 基线已提交 `v0.1.0-verified` | [001-mobile-brickgi/spec.md](./001-mobile-brickgi/spec.md) |
 | **002** | **VoxelRT 启发式无除法整数 HDDA 与 256 KB 叶子层位图优化实验** | `Implemented & Verified` | UE 5.8.4 (`ES3_1` + `SM6`) | Round 3 双端验收通过 (`v0.2.0-voxelrt-ab`) | [002-voxelrt-hdda-optimization/spec.md](./002-voxelrt-hdda-optimization/spec.md) |
 | **003** | **Brixelizer GI 启发式 L1 SH 方向探针与半分辨率双边上采样** | `Implemented & Verified`（AC 3 / 5 通过，AC-3 部分通过，AC-4 未证实） | UE 5.8.4 (`ES3_1` + `SM6`) | A/B 双端实测完成 (`v0.3.0-brixel-ab`) | [003-brixelizer-l1sh-halfres/spec.md](./003-brixelizer-l1sh-halfres/spec.md) |
-| **004** | **世界空间预积分八面体辐照度探针（`r.BrickGI.Octa` v2）** | `Implemented & Verified (v2)`（AC-1 / 2 / 5 通过；`Integrate` 较 v1 快 2.4×，消除条纹/量化/IIR 模糊，平面误差优于 L1 SH 3~6×；默认关闭） | UE 5.8.4 (`ES3_1` + `SM6`) | v2 架构重构与全指标矫正完成 (`v0.4.1-octa-preconvolved`) | [004-octa-directional-probes/spec.md](./004-octa-directional-probes/spec.md) |
+| **004** | **世界空间预积分八面体辐照度探针（`r.BrickGI.Octa` v2 + SH3/Stochastic 优化）** | `Implemented & Verified`（AC-1 / 2 / 5 通过；SH3 预卷积 + `2×2` 随机 1-probe 使 `Integrate` 降至 `0.017 ms`，全链逼近标量基线） | UE 5.8.4 (`ES3_1` + `SM6`) | v2 与 Lumen 启发优化实测完成 (`v0.4.2-octa-lumen-opts`) | [004-octa-directional-probes/spec.md](./004-octa-directional-probes/spec.md) |
+| **005** | **移动端友好型 Lumen Adaptive Screen Probes（`r.BrickGI.AdaptiveProbes`）** | `Implemented & Verified`（AC 5 / 5 全部通过；100% 1D Buffer 原子 + `≤ 6` UAV + `DispatchIndirect`；彻底修复浮雕墙 `16 px` 斑块，`P90-P10` `+31.5%~+34.7%` 超越标量基线；3 Pass 仅 `0.009–0.014 ms`） | UE 5.8.4 (`ES3_1` + `SM6`) | 双端 5 模式实测验收通过 (`v0.5.0-adaptive-probes`) | [005-lumen-adaptive-probes/spec.md](./005-lumen-adaptive-probes/spec.md) |
 
 ---
 
