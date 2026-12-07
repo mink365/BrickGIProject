@@ -1,11 +1,13 @@
-"""Spec 003 Brixelizer A/B analyzer.
+"""Brixelizer / Octa A/B analyzer (Spec 003 and Spec 004).
 
-Parses BrickGI_BrixelAB_{ES31,SM6}.log (ProfileGPU tables + VRAM markers) and the
-matching screenshots, then prints the quantitative tables used by
-specs/003-brixelizer-l1sh-halfres/experiment_report.md.
+Parses the A/B logs (ProfileGPU tables + VRAM markers) and the matching screenshots,
+then prints the quantitative tables used by the experiment reports.
 
 Usage (from project root):
-    python Scripts/analyze_brixelab.py
+    python Scripts/analyze_brixelab.py                    # Spec 003 Brixelizer L1 SH suite
+    python Scripts/analyze_brixelab.py --suite octa       # Spec 004 Octa suite
+    python Scripts/analyze_brixelab.py --assets [--suite octa]
+    python Scripts/analyze_brixelab.py --sh-check
 """
 import re
 import statistics
@@ -16,13 +18,35 @@ import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
-LOGS = {
-    "MobileES31": ROOT / "Saved/Logs/BrickGI_BrixelAB_ES31.log",
-    "DesktopSM6": ROOT / "Saved/Logs/BrickGI_BrixelAB_SM6.log",
-}
-SHOTS = ROOT / "Saved/Screenshots/BrickGI_BrixelAB"
 
-MODES = ["M0_Base", "M1_L1SH", "M2_Half", "M3_FullOpt"]
+# Two suites share the same harness sequence and log markers; they only differ in which directional
+# probe mode the "M1 / M3" configurations enable and where their outputs live.
+SUITES = {
+    "brixel": dict(  # Spec 003: M1/M3 = L1 SH
+        logs="BrickGI_BrixelAB", shots="BrickGI_BrixelAB", m1="M1_L1SH", m3="M3_FullOpt",
+        assets="specs/003-brixelizer-l1sh-halfres/assets", directional="L1SH"),
+    "octa": dict(  # Spec 004: M1/M3 = direction-level octa atlas
+        logs="BrickGI_OctaAB", shots="BrickGI_OctaAB", m1="M1_Octa", m3="M3_OctaHalf",
+        assets="specs/004-octa-directional-probes/assets", directional="Octa"),
+}
+LOGS = {}
+SHOTS = None
+MODES = []
+M1 = M3 = ""
+ASSET_DIR = None
+DIRECTIONAL = ""
+
+
+def configure(suite):
+    global LOGS, SHOTS, MODES, M1, M3, ASSET_DIR, DIRECTIONAL
+    s = SUITES[suite]
+    LOGS = {"MobileES31": ROOT / "Saved/Logs" / (s["logs"] + "_ES31.log"),
+            "DesktopSM6": ROOT / "Saved/Logs" / (s["logs"] + "_SM6.log")}
+    SHOTS = ROOT / "Saved/Screenshots" / s["shots"]
+    M1, M3 = s["m1"], s["m3"]
+    MODES = ["M0_Base", M1, "M2_Half", M3]
+    ASSET_DIR = ROOT / s["assets"]
+    DIRECTIONAL = s["directional"]
 SPHERE_ROI = (slice(85, 515), slice(520, 762))  # sphere between the two cylinders
 FLAT_REGIONS = {  # Z1 Cornell box flat surfaces (y, x)
     "back wall": (slice(60, 250), slice(300, 980)),
@@ -47,7 +71,7 @@ ROW = re.compile(
 MARKER = re.compile(r"=== BRIXEL_MARKER: (\S+)_S(\d) ===")
 NAME_TRIM = " \t" + "".join(chr(c) for c in range(0x2500, 0x25A0))  # box-drawing + block element padding
 VRAM_MARKER = re.compile(r"=== BRIXEL_VRAM_MARKER: (\S+) ===")
-VRAM_LINE = re.compile(r"Screen Probe History\s*:\s*([\d.]+) MB \(View (\d+x\d+), ProbeGrid (\d+x\d+), HalfRes=(\d), L1SH=(\d)\)")
+VRAM_LINE = re.compile(r"Screen Probe History\s*:\s*([\d.]+) MB \(View (\d+x\d+), ProbeGrid (\d+x\d+), HalfRes=(\d), L1SH=(\d)(?:, Octa=(\d))?\)")
 
 
 def parse_log(path):
@@ -72,7 +96,7 @@ def parse_log(path):
         m = VRAM_LINE.search(line)
         if m and cur_tag not in vram:
             vram[cur_tag] = dict(mb=float(m.group(1)), view=m.group(2), probe=m.group(3),
-                                 halfres=int(m.group(4)), l1sh=int(m.group(5)))
+                                 halfres=int(m.group(4)), l1sh=int(m.group(5)), octa=int(m.group(6) or 0))
             cur_tag = None
             continue
         if "GPU Profile for Frame" in line:
@@ -176,7 +200,8 @@ def main():
         for tag in MODES:
             v = vram.get(tag)
             if v:
-                print("| %s | %.3f MB | HalfRes=%d L1SH=%d |" % (tag, v["mb"], v["halfres"], v["l1sh"]))
+                flag = v["l1sh"] if DIRECTIONAL == "L1SH" else v["octa"]
+                print("| %s | %.3f MB | HalfRes=%d %s=%d |" % (tag, v["mb"], v["halfres"], DIRECTIONAL, flag))
 
         for zone in ["Z1", "Z4"]:
             tags = MODES
@@ -222,23 +247,23 @@ def main():
 
         print("\n## Image parity (DebugView 0 final, 0-255 scale)")
         pairs = [("HalfRes effect (scalar) Z1", "M0_Base_Z1_Final", "M2_Half_Z1_Final"),
-                 ("HalfRes effect (L1SH) Z1", "M1_L1SH_Z1_Final", "M3_FullOpt_Z1_Final"),
+                 ("HalfRes effect (%s) Z1" % DIRECTIONAL, "%s_Z1_Final" % M1, "%s_Z1_Final" % M3),
                  ("HalfRes effect (scalar) Z4", "M0_Base_Z4_Final", "M2_Half_Z4_Final"),
-                 ("HalfRes effect (L1SH) Z4", "M1_L1SH_Z4_Final", "M3_FullOpt_Z4_Final"),
-                 ("L1SH effect (full-res) Z1", "M0_Base_Z1_Final", "M1_L1SH_Z1_Final"),
-                 ("L1SH effect (full-res) Z4", "M0_Base_Z4_Final", "M1_L1SH_Z4_Final"),
-                 ("FullOpt vs Base Z1", "M0_Base_Z1_Final", "M3_FullOpt_Z1_Final"),
-                 ("FullOpt vs Base Z4", "M0_Base_Z4_Final", "M3_FullOpt_Z4_Final")]
+                 ("HalfRes effect (%s) Z4" % DIRECTIONAL, "%s_Z4_Final" % M1, "%s_Z4_Final" % M3),
+                 ("%s effect (full-res) Z1" % DIRECTIONAL, "M0_Base_Z1_Final", "%s_Z1_Final" % M1),
+                 ("%s effect (full-res) Z4" % DIRECTIONAL, "M0_Base_Z4_Final", "%s_Z4_Final" % M1),
+                 ("%s+Half vs Base Z1" % DIRECTIONAL, "M0_Base_Z1_Final", "%s_Z1_Final" % M3),
+                 ("%s+Half vs Base Z4" % DIRECTIONAL, "M0_Base_Z4_Final", "%s_Z4_Final" % M3)]
         for label, a, b in pairs:
             if not (SHOTS / platform / (a + ".png")).exists() or not (SHOTS / platform / (b + ".png")).exists():
                 continue
             s = diff_stats(load(platform, a), load(platform, b))
             print("| %s | %.3f | %s | %.3f | %.1f | %.0f |" % (label, s["mae"], pct(s["mae"]), s["rmse"], s["p99"], s["pmax"]))
 
-        print("\n## L1SH brightness offset (Indirect view, mean RGB per flat region)")
+        print("\n## %s brightness offset (Indirect view, mean RGB per flat region)" % DIRECTIONAL)
         for reg, (sy, sx) in FLAT_REGIONS.items():
             row = ["| %s |" % reg]
-            for tag in ["M0_Base", "M1_L1SH"]:
+            for tag in ["M0_Base", M1]:
                 im = load(platform, "%s_Z1_Indirect" % tag)[sy, sx].mean(axis=(0, 1))
                 row.append(" [%.1f, %.1f, %.1f] |" % (im[0], im[1], im[2]))
             print("".join(row))
@@ -251,48 +276,56 @@ def main():
 
         print("\n## Zone 2 thin-wall dark room (full-frame mean RGB)")
         z2 = load(platform, "M3_FullOpt_Z2_AntiLeak").mean(axis=(0, 1))
-        print("| M3_FullOpt | [%.2f, %.2f, %.2f] |" % (z2[0], z2[1], z2[2]))
+        print("| %s | [%.2f, %.2f, %.2f] |" % (M3, z2[0], z2[1], z2[2]))
 
         print("\n## Curved normal directional detail (sphere, Indirect view; common mask)")
-        curved_tags = ["M0_Base", "M1_L1SH", "M3_FullOpt"]
+        curved_tags = ["M0_Base", M1, M3]
         curved_imgs = [load(platform, "%s_Curved_Indirect" % tag) for tag in curved_tags]
         for tag, m in zip(curved_tags, curved_metrics(curved_imgs)):
             print("| %s | %d px | left R-G %+.2f | right R-G %+.2f | sep %.2f | mid-band L-R %.2f | roughness %.3f |" % (
                 tag, m["pixels"], m["left"], m["right"], m["sep"], m["midgrad"], m["rough"]))
-        for label, a, b in [("FullOpt vs Base", "M0_Base_Curved_Final", "M3_FullOpt_Curved_Final"),
-                            ("L1SH vs Base", "M0_Base_Curved_Final", "M1_L1SH_Curved_Final")]:
+        for label, a, b in [("%s+Half vs Base" % DIRECTIONAL, "M0_Base_Curved_Final", M3 + "_Curved_Final"),
+                            ("%s vs Base" % DIRECTIONAL, "M0_Base_Curved_Final", M1 + "_Curved_Final")]:
             s = diff_stats(load(platform, a), load(platform, b))
             print("| %s | MAE %.3f | %s | RMSE %.3f | P99 %.1f |" % (label, s["mae"], pct(s["mae"]), s["rmse"], s["p99"]))
 
 
 ASSET_PLATFORM_PREFIX = {"MobileES31": "ES31", "DesktopSM6": "SM6"}
-ASSET_COPIES = {
-    "MobileES31": [
-        "M0_Base_Z1_Final", "M2_Half_Z1_Final", "M1_L1SH_Z1_Final", "M3_FullOpt_Z1_Final",
-        "M0_Base_Z4_Final", "M2_Half_Z4_Final", "M3_FullOpt_Z4_Final",
-        "M0_Base_Curved_Final", "M1_L1SH_Curved_Final", "M3_FullOpt_Curved_Final",
-        "M0_Base_Curved_Indirect", "M1_L1SH_Curved_Indirect", "M3_FullOpt_Curved_Indirect",
-        "M3_FullOpt_Z2_AntiLeak", "M3_Stab_T0",
-    ],
-    "DesktopSM6": ["M0_Base_Z1_Final", "M3_FullOpt_Z1_Final", "M3_FullOpt_Curved_Indirect", "M3_FullOpt_Z2_AntiLeak"],
-}
-ASSET_HEATS = [  # (name, a, b): |b - a| mean-RGB x12, clipped
-    ("Z1_HalfRes_Scalar_DiffHeat", "M0_Base_Z1_Final", "M2_Half_Z1_Final"),
-    ("Z1_FullOpt_vs_Base_DiffHeat", "M0_Base_Z1_Final", "M3_FullOpt_Z1_Final"),
-    ("Z4_HalfRes_Scalar_DiffHeat", "M0_Base_Z4_Final", "M2_Half_Z4_Final"),
-    ("Z4_FullOpt_vs_Base_DiffHeat", "M0_Base_Z4_Final", "M3_FullOpt_Z4_Final"),
-]
+
+
+def asset_copies():
+    return {
+        "MobileES31": [
+            "M0_Base_Z1_Final", "M2_Half_Z1_Final", M1 + "_Z1_Final", M3 + "_Z1_Final",
+            "M0_Base_Z4_Final", "M2_Half_Z4_Final", M3 + "_Z4_Final",
+            "M0_Base_Curved_Final", M1 + "_Curved_Final", M3 + "_Curved_Final",
+            "M0_Base_Curved_Indirect", M1 + "_Curved_Indirect", M3 + "_Curved_Indirect",
+            "M3_FullOpt_Z2_AntiLeak", "M3_Stab_T0",
+        ],
+        "DesktopSM6": ["M0_Base_Z1_Final", M3 + "_Z1_Final", M3 + "_Curved_Indirect", "M3_FullOpt_Z2_AntiLeak"],
+    }
+
+
+def asset_heats():
+    return [  # (name, a, b): |b - a| mean-RGB x12, clipped
+        ("Z1_HalfRes_Scalar_DiffHeat", "M0_Base_Z1_Final", "M2_Half_Z1_Final"),
+        ("Z1_FullOpt_vs_Base_DiffHeat", "M0_Base_Z1_Final", M3 + "_Z1_Final"),
+        ("Z1_M1_vs_Base_DiffHeat", "M0_Base_Z1_Final", M1 + "_Z1_Final"),
+        ("Z4_HalfRes_Scalar_DiffHeat", "M0_Base_Z4_Final", "M2_Half_Z4_Final"),
+        ("Z4_FullOpt_vs_Base_DiffHeat", "M0_Base_Z4_Final", M3 + "_Z4_Final"),
+    ]
 
 
 def export_assets(dst):
     dst.mkdir(parents=True, exist_ok=True)
-    for platform, names in ASSET_COPIES.items():
+    copies, heats = asset_copies(), asset_heats()
+    for platform, names in copies.items():
         prefix = ASSET_PLATFORM_PREFIX[platform]
         for name in names:
             src = SHOTS / platform / (name + ".png")
             if src.exists():
                 Image.open(src).save(dst / ("%s_%s.png" % (prefix, name)))
-        for name, a, b in ASSET_HEATS:
+        for name, a, b in heats:
             pa, pb = SHOTS / platform / (a + ".png"), SHOTS / platform / (b + ".png")
             if pa.exists() and pb.exists():
                 heat = np.clip(np.abs(load(platform, b) - load(platform, a)).mean(axis=2) * 12.0, 0, 255)
@@ -345,8 +378,9 @@ def sh_kernel_check():
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
+    configure("octa" if "--suite" in sys.argv and sys.argv[sys.argv.index("--suite") + 1] == "octa" else "brixel")
     if "--assets" in sys.argv:
-        export_assets(ROOT / "specs/003-brixelizer-l1sh-halfres/assets")
+        export_assets(ASSET_DIR)
     if "--sh-check" in sys.argv:
         sh_kernel_check()
     if "--sh-check" not in sys.argv and "--assets-only" not in sys.argv:

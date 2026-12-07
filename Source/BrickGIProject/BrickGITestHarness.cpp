@@ -94,10 +94,16 @@ void ABrickGITestHarness::BeginPlay()
 
 	const bool bABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIABTest"));
 	const bool bBrixelABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIBrixelABTest"));
-	bBenchEnabled = bABTest || bBrixelABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
+	const bool bOctaABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIOctaABTest"));
+	bBenchEnabled = bABTest || bBrixelABTest || bOctaABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
 	if (bBenchEnabled)
 	{
-		if (bBrixelABTest)
+		if (bOctaABTest)
+		{
+			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_OctaAB"), FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
+		else if (bBrixelABTest)
 		{
 			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_BrixelAB"), FeatureLevelTag);
 			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
@@ -122,11 +128,15 @@ void ABrickGITestHarness::BeginPlay()
 		}
 
 		UE_LOG(LogBrickGIBench, Display, TEXT("BrickGI Automated %s ENABLED (%s). Output: %s"),
-			bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark")),
+			bOctaABTest ? TEXT("Octa Direction-Level Probe A/B Test") : (bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark"))),
 			*FeatureLevelTag, *BenchOutputDir);
-		if (bBrixelABTest)
+		if (bOctaABTest)
 		{
-			BuildBrixelizerABSequence();
+			BuildBrixelizerABSequence(true);
+		}
+		else if (bBrixelABTest)
+		{
+			BuildBrixelizerABSequence(false);
 		}
 		else if (bABTest)
 		{
@@ -736,7 +746,7 @@ void ABrickGITestHarness::SpawnCurvedNormalDetailProps()
 	SpawnProp(TEXT("Brixel_CylR"), CylinderMesh, FVector(-55.0,  45.0, 95.0), FVector(0.32, 0.32, 1.70));
 }
 
-void ABrickGITestHarness::BuildBrixelizerABSequence()
+void ABrickGITestHarness::BuildBrixelizerABSequence(bool bOctaSuite)
 {
 	BenchSteps.Reset();
 
@@ -745,15 +755,23 @@ void ABrickGITestHarness::BuildBrixelizerABSequence()
 		BenchSteps.Add({ Name, WaitFrames, MoveTemp(Action) });
 	};
 
+	// Directional-probe mode switch: the Brixelizer suite toggles L1 SH, the Octa suite (Spec 004)
+	// toggles the direction-level atlas instead. Both suites keep the other directional mode off.
+	auto ApplyDir = [this, bOctaSuite](int32 Dir)
+	{
+		SetCVarInt(TEXT("r.BrickGI.L1SH"), bOctaSuite ? 0 : Dir);
+		SetCVarInt(TEXT("r.BrickGI.Octa"), bOctaSuite ? Dir : 0);
+	};
+
 	// Warmup Zone 1 Cornell Box so multi-bounce BrickGI radiosity is 100% converged
-	AddStep(TEXT("Brixel_Warmup"), 55, [this]()
+	AddStep(TEXT("Brixel_Warmup"), 55, [this, ApplyDir]()
 	{
 		ConfigureCamera(FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), 82.0f);
 		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
 		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
 		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
 		SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), 1);
-		SetCVarInt(TEXT("r.BrickGI.L1SH"), 0);
+		ApplyDir(0);
 		SetCVarInt(TEXT("r.BrickGI.HalfRes"), 0);
 		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
 	});
@@ -765,10 +783,10 @@ void ABrickGITestHarness::BuildBrixelizerABSequence()
 		int32 HalfRes;
 	};
 	const FBrixelMode Modes[4] = {
-		{ TEXT("M0_Base"),    0, 0 },
-		{ TEXT("M1_L1SH"),    1, 0 },
-		{ TEXT("M2_Half"),    0, 1 },
-		{ TEXT("M3_FullOpt"), 1, 1 }
+		{ TEXT("M0_Base"), 0, 0 },
+		{ bOctaSuite ? TEXT("M1_Octa") : TEXT("M1_L1SH"), 1, 0 },
+		{ TEXT("M2_Half"), 0, 1 },
+		{ bOctaSuite ? TEXT("M3_OctaHalf") : TEXT("M3_FullOpt"), 1, 1 }
 	};
 
 	// ---- PART A: ZONE 1 CORNELL 4-WAY ABLATION (VRAM + ProfileGPU + Visual Parity) ----
@@ -777,9 +795,9 @@ void ABrickGITestHarness::BuildBrixelizerABSequence()
 		const FString Tag(M.Tag);
 		const int32 L1 = M.L1SH;
 		const int32 HR = M.HalfRes;
-		AddStep(FString::Printf(TEXT("Z1_%s_Prep"), *Tag), 24, [this, L1, HR]()
+		AddStep(FString::Printf(TEXT("Z1_%s_Prep"), *Tag), 24, [this, ApplyDir, L1, HR]()
 		{
-			SetCVarInt(TEXT("r.BrickGI.L1SH"), L1);
+			ApplyDir(L1);
 			SetCVarInt(TEXT("r.BrickGI.HalfRes"), HR);
 			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
 		});
@@ -809,9 +827,9 @@ void ABrickGITestHarness::BuildBrixelizerABSequence()
 	}
 
 	// ---- PART B: TEMPORAL STABILITY CHECK ON M3_FullOpt (8 consecutive frames, DebugView 1) ----
-	AddStep(TEXT("M3_Stab_Prep"), 16, [this]()
+	AddStep(TEXT("M3_Stab_Prep"), 16, [this, ApplyDir]()
 	{
-		SetCVarInt(TEXT("r.BrickGI.L1SH"), 1);
+		ApplyDir(1);
 		SetCVarInt(TEXT("r.BrickGI.HalfRes"), 1);
 		SetCVarInt(TEXT("r.BrickGI.DebugView"), 1);
 	});
@@ -831,18 +849,18 @@ void ABrickGITestHarness::BuildBrixelizerABSequence()
 		ConfigureCamera(FVector(-250, 0, 165), FRotator(-6.0f, 0.0f, 0.0f), 74.0f);
 	});
 	const FBrixelMode CurvedModes[3] = {
-		{ TEXT("M0_Base"),    0, 0 },
-		{ TEXT("M1_L1SH"),    1, 0 },
-		{ TEXT("M3_FullOpt"), 1, 1 }
+		{ TEXT("M0_Base"), 0, 0 },
+		{ bOctaSuite ? TEXT("M1_Octa") : TEXT("M1_L1SH"), 1, 0 },
+		{ bOctaSuite ? TEXT("M3_OctaHalf") : TEXT("M3_FullOpt"), 1, 1 }
 	};
 	for (const FBrixelMode& M : CurvedModes)
 	{
 		const FString Tag(M.Tag);
 		const int32 L1 = M.L1SH;
 		const int32 HR = M.HalfRes;
-		AddStep(FString::Printf(TEXT("Curved_%s_Prep"), *Tag), 22, [this, L1, HR]()
+		AddStep(FString::Printf(TEXT("Curved_%s_Prep"), *Tag), 22, [this, ApplyDir, L1, HR]()
 		{
-			SetCVarInt(TEXT("r.BrickGI.L1SH"), L1);
+			ApplyDir(L1);
 			SetCVarInt(TEXT("r.BrickGI.HalfRes"), HR);
 			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
 		});
@@ -868,9 +886,9 @@ void ABrickGITestHarness::BuildBrixelizerABSequence()
 		const FString Tag(M.Tag);
 		const int32 L1 = M.L1SH;
 		const int32 HR = M.HalfRes;
-		AddStep(FString::Printf(TEXT("Z4_%s_Prep"), *Tag), 20, [this, L1, HR]()
+		AddStep(FString::Printf(TEXT("Z4_%s_Prep"), *Tag), 20, [this, ApplyDir, L1, HR]()
 		{
-			SetCVarInt(TEXT("r.BrickGI.L1SH"), L1);
+			ApplyDir(L1);
 			SetCVarInt(TEXT("r.BrickGI.HalfRes"), HR);
 			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
 		});
@@ -895,10 +913,10 @@ void ABrickGITestHarness::BuildBrixelizerABSequence()
 	}
 
 	// ---- PART E: ZONE 2 0.5m THIN-WALL ANTI-LEAK WITH M3_FullOpt ----
-	AddStep(TEXT("Z2_M3_Prep"), 20, [this]()
+	AddStep(TEXT("Z2_M3_Prep"), 20, [this, ApplyDir]()
 	{
 		ConfigureCamera(FVector(180, 1400, 180), FRotator(-6.0f, 180.0f, 0.0f), 82.0f);
-		SetCVarInt(TEXT("r.BrickGI.L1SH"), 1);
+		ApplyDir(1);
 		SetCVarInt(TEXT("r.BrickGI.HalfRes"), 1);
 		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
 	});

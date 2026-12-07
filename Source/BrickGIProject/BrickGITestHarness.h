@@ -44,7 +44,7 @@ private:
 	};
 	void BuildBenchmarkSequence();
 	void BuildVoxelRTABSequence();
-	void BuildBrixelizerABSequence();
+	void BuildBrixelizerABSequence(bool bOctaSuite = false);
 	void SpawnCurvedNormalDetailProps();
 
 	UPROPERTY()
