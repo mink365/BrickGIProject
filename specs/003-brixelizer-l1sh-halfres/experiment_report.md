@@ -247,3 +247,20 @@ python Scripts\analyze_brixelab.py --sh-check
 | 曲面测试纯间接光 Base / L1SH / FullOpt | ![ES31 Curved Ind Base](./assets/ES31_M0_Base_Curved_Indirect.png) ![ES31 Curved Ind L1SH](./assets/ES31_M1_L1SH_Curved_Indirect.png) ![ES31 Curved Ind FullOpt](./assets/ES31_M3_FullOpt_Curved_Indirect.png) | ![SM6 Curved Ind FullOpt](./assets/SM6_M3_FullOpt_Curved_Indirect.png) |
 | Zone 2 `0.5m` 薄墙暗室（FullOpt） | ![ES31 Z2](./assets/ES31_M3_FullOpt_Z2_AntiLeak.png) | ![SM6 Z2](./assets/SM6_M3_FullOpt_Z2_AntiLeak.png) |
 | FullOpt 时域稳定性 T0（`DebugView 1`） | ![ES31 Stab](./assets/ES31_M3_Stab_T0.png) | — |
+| 子探针起伏墙（v0.4.1 新增）：Base / L1SH / FullOpt | ![Relief Base](./assets/ES31_M0_Base_Relief_Final.png) ![Relief L1SH](./assets/ES31_M1_L1SH_Relief_Final.png) ![Relief FullOpt](./assets/ES31_M3_FullOpt_Relief_Final.png) | — |
+
+---
+
+## 9. v0.4.1 代码审查修正与子探针微面复测补遗
+
+在 Spec 004 v2 重构期间，同步修复了本 Spec 审查中发现的 3 项实现问题，并补测了 115 步新增的子探针 `±45°` 起伏墙（单微面 `~6.9 px < 16 px` 探针间距，中灰反照率 `0.45`）：
+
+1. **资源与着色器置换清理**：`!bUseL1SH` 下不再创建 12 张 `1×1` 无效 `ProbeSH` RDG 纹理；`ShouldCompilePermutation` 已裁剪互斥非法置换（`L1SH && Octa`、`Uniform && L1SH`）。
+2. **`BrickGICompositePS` 性能与边缘安全修复**：
+   - 新增 25% 偶像素锚点直接 1-tap 读取快路径，避免锚点像素二次模糊；
+   - 在 `NormalDecodeMode == 1 | 2`（Desktop SM6 / Mobile Deferred）下移除 4 次冗余全分辨率 `SceneDepthTex.Load`；
+   - 为 1-tap `ProbeSH` 全分辨率方向调制补齐深度与法线校验（`ProbeDRel < 0.08 && dot(FullNorm, ProbeNS) > 0.25`），防止轮廓误借背景探针；
+   - 同机空闲态复测 `SM6 Z4` 实测确认：`M2_Half`（`Integrate 0.013 / Denoise 0.007 / Composite 0.023 = 0.043 ms`），`M3_FullOpt`（`0.014 / 0.008 / 0.025 = 0.047 ms`）。
+3. **新增子探针高频起伏墙实测（`Relief_Final` / `Relief_Indirect`，`ES31`）**：
+   - `Relief_Final` 微面红绿对比度（`P90-P10`）：`M0_Base 42.14` vs `M1_L1SH 40.05` vs `M3_FullOpt 27.16`；`Relief_Indirect`：`M0_Base 39.85` vs `M1_L1SH 33.91`（低于 Spec 004 v2 `M1_Octa` 的 `37.72`）。
+   - **新发现视觉问题**：在 `ES31_M1_L1SH_Relief_Final.png` 中心拍频 Mipmap 回退带上，`L1SH` 因相邻正反 `±45°` 探针的 `L1` 向量在 `ProbeSHMip` 中相互抵消而出现可见暗灰小方格；同期 `Spec 004 v2 Octa` 无此暗块，且 Z1/Z4 平面误差仅为 L1 SH 的 `1/3 ~ 1/6`。因此进一步巩固了 §6 建议：**移动端默认推荐关闭 `L1SH`，仅保留 `HalfRes = 1`（`3.625 MB`）或按需选用 `Spec 004 v2 Octa`**。

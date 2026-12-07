@@ -746,6 +746,37 @@ void ABrickGITestHarness::SpawnCurvedNormalDetailProps()
 	SpawnProp(TEXT("Brixel_CylR"), CylinderMesh, FVector(-55.0,  45.0, 95.0), FVector(0.32, 0.32, 1.70));
 }
 
+void ABrickGITestHarness::SpawnSubProbeReliefProps()
+{
+	if (!CubeMesh) return;
+
+	// High-frequency sub-probe (+/-45 deg alternating facets, ~6.9px per facet / 13.9px period at Dist=225cm,
+	// strictly incommensurate with the 16px Screen Probe grid) placed under Zone 1 ceiling (X=320, Z=220)
+	// in indirect shadow between Red (-Y) & Green (+Y) walls. Mid-gray albedo (0.45) avoids ACES clipping.
+	const double SideCm = 2.6;
+	const double StepYCm = SideCm * 1.41421356; // 3.677 cm per sawtooth tooth
+	for (int32 i = -16; i <= 16; ++i)
+	{
+		const FString Label = FString::Printf(TEXT("Brixel_ReliefRib_%d"), i + 16);
+		UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(this, *Label);
+		Comp->SetStaticMesh(CubeMesh);
+		Comp->SetMobility(EComponentMobility::Movable);
+		Comp->SetWorldLocation(FVector(320.0, double(i) * StepYCm, 220.0));
+		Comp->SetWorldRotation(FRotator(0.0f, 45.0f, 0.0f));
+		Comp->SetWorldScale3D(FVector(SideCm / 100.0, SideCm / 100.0, 1.60));
+		Comp->SetCastShadow(true);
+		if (BaseShapeMat)
+		{
+			UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(BaseShapeMat, this);
+			MID->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.45f, 0.45f, 0.45f));
+			MID->SetScalarParameterValue(TEXT("Roughness"), 0.94f);
+			Comp->SetMaterial(0, MID);
+		}
+		Comp->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepWorldTransform);
+		Comp->RegisterComponent();
+	}
+}
+
 void ABrickGITestHarness::BuildBrixelizerABSequence(bool bOctaSuite)
 {
 	BenchSteps.Reset();
@@ -874,6 +905,35 @@ void ABrickGITestHarness::BuildBrixelizerABSequence(bool bOctaSuite)
 			RequestBenchScreenshot(FString::Printf(TEXT("%s_Curved_Indirect"), *Tag));
 		});
 		AddStep(FString::Printf(TEXT("Curved_%s_ExitIndir"), *Tag), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	// ---- PART C.5: SUB-PROBE HIGH-FREQUENCY CORRUGATED RELIEF TEST (~6.9px facets < 16px probe) ----
+	AddStep(TEXT("Relief_Spawn"), 14, [this]()
+	{
+		SpawnSubProbeReliefProps();
+		ConfigureCamera(FVector(95, 0, 220), FRotator(0.0f, 0.0f, 0.0f), 74.0f);
+	});
+	for (const FBrixelMode& M : CurvedModes)
+	{
+		const FString Tag(M.Tag);
+		const int32 L1 = M.L1SH;
+		const int32 HR = M.HalfRes;
+		AddStep(FString::Printf(TEXT("Relief_%s_Prep"), *Tag), 22, [this, ApplyDir, L1, HR]()
+		{
+			ApplyDir(L1);
+			SetCVarInt(TEXT("r.BrickGI.HalfRes"), HR);
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		});
+		AddStep(FString::Printf(TEXT("Relief_%s_CapFinal"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Relief_Final"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Relief_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+		AddStep(FString::Printf(TEXT("Relief_%s_CapIndir"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Relief_Indirect"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Relief_%s_ExitIndir"), *Tag), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
 	}
 
 	// ---- PART D: ZONE 4 MULTI-PILLAR CORRIDOR (4-Way Ablation ProfileGPU + Edge Parity) ----

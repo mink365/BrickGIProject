@@ -55,11 +55,17 @@ FLAT_REGIONS = {  # Z1 Cornell box flat surfaces (y, x)
     "green wall": (slice(100, 480), slice(1130, 1270)),
 }
 Z1_PASSES = [
-    "GenerateScreenProbes", "ReprojectScreenProbes", "TraceScreenProbesHDDA",
+    "GenerateScreenProbes", "ReprojectScreenProbes", "OctaReproject",
+    "TraceScreenProbesHDDA", "OctaFilter",
     "FilterScreenProbes", "BuildScreenProbeMipmap", "IntegrateScreenProbes",
     "TemporalDenoise", "BrickGIComposite", "BrickDirectLighting", "BrickRadiosity",
     "MobileBrickGI",
 ]
+POST_CHAIN_PASSES = [
+    "OctaReproject", "OctaFilter", "IntegrateScreenProbes",
+    "TemporalDenoise", "BrickGIComposite",
+]
+RELIEF_ROI = (slice(160, 560), slice(430, 850))  # central ~30 sub-probe +/-45 deg facets
 
 SEP = r"[\u2502\u2503]"  # light / heavy vertical box-drawing separators used by ProfileGPU
 ROW = re.compile(
@@ -244,6 +250,28 @@ def main():
                     base = s
                 row.append(" `%.3f`%s |" % (s, "" if s == base else " (**%+.1f%%**)" % ((s - base) / base * 100.0)))
             print("".join(row))
+            row = ["| Full Post Chain (OctaReproj+OctaFilter+Integ+Denoise+Comp) |"]
+            base = None
+            for tag in tags:
+                s = 0.0
+                ok = True
+                for name in POST_CHAIN_PASSES:
+                    b = prof.get("%s_%s" % (zone, tag), {}).get(name)
+                    if name in ("OctaReproject", "OctaFilter"):
+                        if b and len(b["excl"]) >= 3:
+                            s += med(b["excl"])
+                    else:
+                        if not b or len(b["excl"]) < 3:
+                            ok = False
+                            break
+                        s += med(b["excl"])
+                if not ok:
+                    row.append(" n/a |")
+                    continue
+                if base is None:
+                    base = s
+                row.append(" `%.3f`%s |" % (s, "" if s == base else " (**%+.1f%%**)" % ((s - base) / base * 100.0)))
+            print("".join(row))
 
         print("\n## Image parity (DebugView 0 final, 0-255 scale)")
         pairs = [("HalfRes effect (scalar) Z1", "M0_Base_Z1_Final", "M2_Half_Z1_Final"),
@@ -289,6 +317,30 @@ def main():
             s = diff_stats(load(platform, a), load(platform, b))
             print("| %s | MAE %.3f | %s | RMSE %.3f | P99 %.1f |" % (label, s["mae"], pct(s["mae"]), s["rmse"], s["p99"]))
 
+        relief_check = SHOTS / platform / ("M0_Base_Relief_Final.png")
+        if relief_check.exists():
+            print("\n## Sub-probe (+/-45 deg, ~6.9px facet) corrugated relief directional contrast")
+            for suffix in ["Relief_Final", "Relief_Indirect"]:
+                print("### %s" % suffix)
+                for tag in curved_tags:
+                    p = SHOTS / platform / ("%s_%s.png" % (tag, suffix))
+                    if not p.exists():
+                        continue
+                    roi = load(platform, "%s_%s" % (tag, suffix))[RELIEF_ROI]
+                    # Column profile of R-G averaged vertically across the ribs
+                    rg_col = (roi[..., 0] - roi[..., 1]).mean(axis=0)
+                    # High-pass remove slow horizontal red-to-green room gradient (21px moving average)
+                    k = 21
+                    pad = np.pad(rg_col, k // 2, mode="edge")
+                    smooth = np.convolve(pad, np.ones(k) / k, mode="valid")
+                    osc = rg_col - smooth
+                    # Peak-to-peak alternating facet contrast (90th - 10th percentile of detrended R-G)
+                    p90, p10 = np.percentile(osc, 90), np.percentile(osc, 10)
+                    std_osc = float(osc.std())
+                    mean_luma = float(roi.mean())
+                    print("| %s | mean luma %.1f | detrended R-G std %.2f | P90-P10 facet contrast %.2f |" % (
+                        tag, mean_luma, std_osc, p90 - p10))
+
 
 ASSET_PLATFORM_PREFIX = {"MobileES31": "ES31", "DesktopSM6": "SM6"}
 
@@ -300,6 +352,8 @@ def asset_copies():
             "M0_Base_Z4_Final", "M2_Half_Z4_Final", M3 + "_Z4_Final",
             "M0_Base_Curved_Final", M1 + "_Curved_Final", M3 + "_Curved_Final",
             "M0_Base_Curved_Indirect", M1 + "_Curved_Indirect", M3 + "_Curved_Indirect",
+            "M0_Base_Relief_Final", M1 + "_Relief_Final", M3 + "_Relief_Final",
+            "M0_Base_Relief_Indirect", M1 + "_Relief_Indirect", M3 + "_Relief_Indirect",
             "M3_FullOpt_Z2_AntiLeak", "M3_Stab_T0",
         ],
         "DesktopSM6": ["M0_Base_Z1_Final", M3 + "_Z1_Final", M3 + "_Curved_Indirect", "M3_FullOpt_Z2_AntiLeak"],

@@ -46,6 +46,7 @@ private:
 	void BuildVoxelRTABSequence();
 	void BuildBrixelizerABSequence(bool bOctaSuite = false);
 	void SpawnCurvedNormalDetailProps();
+	void SpawnSubProbeReliefProps();
 
 	UPROPERTY()
 	TObjectPtr<UStaticMesh> CubeMesh;

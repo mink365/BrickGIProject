@@ -1,73 +1,73 @@
-# Design 004: 方向级八面体 Radiance 探针技术架构
+# Design 004: 世界空间预积分八面体辐照度探针技术架构（v2）
 
-## 1. 数据布局
+## 1. 核心区分：Radiance 图 vs 预积分 Irradiance 八面体图
 
-复用 Spec 001 已有的 `ProbeRadianceAtlas`（`ProbeGridSize × 8`，`R11G11B10F`，`640×360 = 0.879 MB`）。此前它只用于调试视图 3；本 Spec 让它成为实际参与着色的数据。
+对照本地 UE5 Lumen（`LumenScreenProbeFiltering.usf` / `PROBE_IRRADIANCE_FORMAT_OCT`）与 DDGI 设计：
+- **Radiance 图**按入射光线方向存储 $L(\omega_i)$，像素级着色时必须做全半球余弦循环积分（Spec 004 v1 的 `+207%` 慢路径根因）；
+- **预积分 Irradiance 八面体图**按接收法线方向 $n$ 在 **Probe 级**提前完成余弦卷积 $E(n) = \int_{\Omega^+} L(\omega_i)\max(n\cdot\omega_i, 0)\,d\omega_i$，像素级只需按世界法线 `OctEncode(n)` **单次硬件双线性采样（1-tap `SampleLevel`）**即可得到漫反射辐照度。
 
-| 纹理 | 尺寸与格式 | 显存 | 用途 |
+---
+
+## 2. 数据布局与显存核算（`1280×720`，`80×45` 探针网格）
+
+每个探针占用 `8×8` 纹素，其中内部 **`6×6` 为世界空间等面积八面体编码（`OctEncode / OctDecode`）**，外圈 **`1 px` 为 DDGI 无缝翻转边界**，确保硬件 `SF_Bilinear` 采样在任何法线方向上零跨图块渗色：
+
+| 纹理 | 尺寸与格式 | 单张显存 | 生命周期与用途 |
 | :--- | :--- | :--- | :--- |
-| `ProbeRadianceAtlas`（已有） | `640×360 R11G11B10F` | `0.879 MB` | 当前帧每条光线的入射 Radiance（每帧清零，仅被追踪的探针写入） |
-| `OctaReproj` | 同上 | `0.879 MB` | 上帧方向图重投影到当前探针 |
-| `OctaFiltered` | 同上 | `0.879 MB` | 方向级时域累积 + 空间滤波结果，供 `Integrate` 采样 |
-| `PrevOcta`（历史） | 同上 | `0.879 MB` | `OctaFiltered` 的逐帧提取 |
+| `ProbeRadianceAtlas`（已有） | `640×360 R11G11B10F` | `0.879 MB` | 保留用于 `DebugView 3` 原始光线图调试 |
+| `PrevOcta`（外部历史） | `640×360 R11G11B10F` | `0.879 MB` | 上一帧提取的纯时域 `OctaTemporal` |
+| `OctaReproj`（RDG 瞬态） | `640×360 R11G11B10F` | `0.879 MB` | `OctaReprojectCS` 写入、`Trace` 读取后即释放 |
+| `OctaTemporal`（RDG 提取） | `640×360 R11G11B10F` | `0.879 MB` | `Trace` 预积分 + 时域 EMA 输出，**唯一提取至 `PrevOcta` 的缓冲** |
+| `OctaFiltered`（RDG 瞬态） | `640×360 R11G11B10F` | `0.879 MB` | `OctaFilterCS` 只读滤波输出，供 `Integrate` / `Composite` 采样（**与已释放的 `OctaReproj` 在 RDG 瞬态堆内共享物理显存**） |
 
-方向格索引约定与 `SampleUniformHemisphere` 一致：线程 `x` 对应 `cosθ` 分层（`(x + jitter) / 8`），线程 `y` 对应方位角 `φ`。每个探针的 64 个格子面积（立体角）相等，均为 `2π / 64`。
+- **RDG 别名后净增显存**：`PrevOcta + OctaTemporal + max(OctaReproj, OctaFiltered) = 3 × 0.879 MB = +2.636 MB`（若不别名则为 `4 × 0.879 = +3.516 MB`）。
+- 屏幕缓冲池总计：全分辨率 `11.536 → 14.172 MB`，半分辨率 `3.625 → 6.262 MB`；同时在 `!bUseL1SH` 下不再分配 12 张 `1×1` 死 `ProbeSH` RDG 纹理。
 
-`r.BrickGI.Octa = 1` 时屏幕缓冲池从 `11.536 MB` 增至 `14.172 MB`；半分辨率下从 `3.625 MB` 增至 `6.262 MB`。
+---
 
-## 2. Pass 拓扑（Octa 模式新增两个 Pass）
+## 3. Pass 拓扑与 UAV 约束
 
 ```
-GenerateScreenProbes → ReprojectScreenProbes → OctaReproject → TraceScreenProbesHDDA
-  → OctaFilter → FilterScreenProbes / BuildScreenProbeMipmap（标量，仅作兜底）→ IntegrateScreenProbes → TemporalDenoise → BrickGIComposite
+GenerateScreenProbes → ReprojectScreenProbes → OctaReproject (世界空间同格重投影)
+  → TraceScreenProbesHDDA (64光线 → groupshared 预积分 6×6+1px → 纯时域 EMA 写入 OctaTemporal)
+  → OctaFilter (只读 OctaTemporal 做 3×3 空间双边滤波 → 写入 OctaFiltered，永不写回历史)
+  → FilterScreenProbes / BuildScreenProbeMipmap (标量兜底与 DebugView 6)
+  → IntegrateScreenProbes (3×3 高斯探针 + 1-tap 硬件双线性查表)
+  → TemporalDenoise → BrickGIComposite (锚点直出 + 深度/法线校验 1-tap Octa 方向调制)
 ```
 
-| Pass | 线程组 / 线程 | UAV 数 | 职责 |
-| :--- | :--- | :--- | :--- |
-| `OctaReprojectCS` | 8×8 组 = 一个探针；线程 = 一个方向格 | 1 | 用与标量重投影相同的平面距离 / 法线 / 空间权重，在上一帧 `PrevOcta` 中取同索引方向格做加权平均 |
-| `TraceScreenProbesHDDA`（Octa 置换） | 不变 | 5 | 均匀半球采样；每条光线写入方向格；同时按 `(2π/64)·Σ L_i·cosθ_i` 写出标量兜底辐照度 |
-| `OctaFilterCS` | 8×8 组 = 一个探针；线程 = 一个方向格 | 1 | 方向级时域累积 + 3×3 探针空间双边滤波 |
-| `IntegrateScreenProbesCS`（Octa 置换） | 不变 | 1 | 按像素法线做余弦加权求和 |
+| Pass | 线程组 / 线程 | UAV 数 | 说明 |
+| :--- | :--- | :---: | :--- |
+| `OctaReprojectCS` | `8×8` 组 = 1 探针 | 1 | 世界空间同法线格跨帧重投影（消除切线极点失配） |
+| `TraceScreenProbesHDDACS`（Octa 置换） | `8×8` 组 = 1 探针 | 3 | 64 线程各追 1 射线 → `groupshared`（`1.75 KB` TGSM）→ 64 线程并行预积分全部 `8×8` 格并做纯时域 EMA |
+| `OctaFilterCS` | `8×8` 组 = 1 探针 | 1 | 纯只读 3×3 双边空域滤波（9 次读取，较 v1 减半），仅喂给下游 |
+| `IntegrateScreenProbesCS`（Octa 置换） | `8×8` 像素组 | 1 | 3×3 探针 × 1-tap `SampleLevel`（总计 `≤ 9 tap`） |
+| `BrickGICompositePS`（Half+Octa 置换） | 全屏 PS | 0 (1 RT) | 25% 偶像素锚点直出 + 非锚点 2×2 双边上采样 + 深度/法线校验 1-tap Octa 方向调制 |
 
-`ES3_1` 的 `≤ 8 UAV` 约束满足（所有 Pass `≤ 5 UAV`）。
+全部 Pass 严格满足移动端 ES3.1 `≤ 8 UAV` 限制（最大 `5 UAV`），且 `ShouldCompilePermutation` 已裁剪互斥非法置换（`L1SH && Octa`、`Uniform && (L1SH || Octa)`）。
 
-## 3. 关键算法
+---
 
-### 3.1 方向级时域累积（`OctaFilterCS`）
+## 4. 关键算法细节
 
-按探针状态逐方向处理：
+### 4.1 `6×6 + 1px` DDGI 无缝边界映射（`DecodeIrradianceOctaCellDir` / `SampleIrradianceOcta`）
 
-| 探针状态 | 含义 | 该方向格的输出 |
-| :--- | :--- | :--- |
-| `3` | 本帧已追踪且有历史 | `lerp(Hist, min(Raw, max(Hist·2.5 + 0.5, 1.5)), OctaTemporalAlpha)` |
-| `1` | 有历史，本帧未追踪（`QuarterRate` 下的 3/4 探针） | `Hist` |
-| `0` / `2` | 本帧已追踪，无历史 | `Raw` |
+- 内部有效纹素 `sx, sy ∈ [1, 6]` 映射到八面体坐标 `OctUV = (float2(sx, sy) - 0.5) / 6.0`；
+- 外圈 `1 px` 边界（`sx ∈ {0, 7}` 或 `sy ∈ {0, 7}`）按八面体拓扑折叠：四角对角映射（如 `(0,0) ↔ (6,6)`），四边镜像翻转（如 `x=0 → (1, 7-y)`）；
+- 像素端查表直接计算 `TilePx = ProbeCoord * 8 + (1.0 + OctEncode(WorldNorm) * 6.0)`，单次 `SampleLevel(LinearClampSampler, TilePx * InvAtlasSize, 0)` 即可在 `[1, 7]` 内部实现跨八面体接缝的完美硬件双线性插值。
 
-时域权重 `OctaTemporalAlpha = 0.5`。标量路径的探针级累积权重为 `0.14`；八面体的逐方向样本噪声更大，且每帧有 3/4 探针完全依赖历史，因此采用更高的新样本权重以保证收敛。
+### 4.2 共享内存控制变量余弦预积分（`TraceScreenProbesHDDACS`）
 
-### 3.2 方向级空间滤波
+每个探针的 64 个线程在完成 5 级 64-bit HDDA 追踪后，将 `(RayDir, RayRadiance)` 写入 `groupshared`（`64 × 24B + 256B = 1.75 KB`），随后 64 个线程并行对应 `8×8` 中的每一个目标法线方向 `CellDir = DecodeIrradianceOctaCellDir(GroupThreadId.xy)`：
 
-与标量 `FilterScreenProbesCS` 相同的权重（中心 `1.5`、十字 `0.85`、对角 `0.55`，乘以平面距离权重与法线相似度 `^8`），但对每个方向格独立执行。相邻探针法线不同时，同索引方向格对应的世界方向略有偏差；法线相似度权重使该偏差只在曲面处出现（见实验报告 §4.3）。
+$$E(\text{CellDir}) = \frac{\pi}{\max\left(\sum_{k=0}^{63}\max(\text{CellDir}\cdot\omega_k, 0),\; 8.0\right)} \sum_{k=0}^{63} L_k \max(\text{CellDir}\cdot\omega_k, 0)$$
 
-### 3.3 余弦加权求和（`IntegrateScreenProbesCS`）
+- 当 `CellDir == WorldNorm` 时，均匀半球 64 条样本的 $\sum \cos\theta_k \approx 32$，公式自然化简为无偏估计 $\frac{2\pi}{64}\sum L_k\cos\theta_k$，且自带控制变量（self-normalized）降方差效果；
+- 当 `CellDir` 相对基面倾斜 `45°`（法线贴图/微面）时，分母自适应补偿下半球未追踪区域的立体角缺口，避免倾斜法线人为变暗；`max(..., 8.0)` 防止地平线以下出现 `0/0` 数值爆炸。
+- 紧接着仅对有历史探针（`NormStat.w >= 2.5`）执行纯时域 EMA（`OctaTemporalAlpha = 0.14`）写入 `RWOctaTemporal`；`QuarterRate` 未追踪探针直接透传 `OctaReprojTex`，**彻底杜绝空域滤波写回历史导致的无限递归 IIR 模糊**。
 
-对像素法线 `n`：
+### 4.3 `BrickGICompositePS` 性能与边缘安全修复（Spec 003 / 004 共享）
 
-1. 在探针空间取 `2×2` 双线性邻域，每个探针的权重为 `W_bilinear · exp2(-平面距离·k) · dot(n, N_probe)^2`。
-2. 把 `n` 变换到探针的切线空间 `(T, B, N_probe)`，得到 `n_local`。
-3. 把 8×8 方向格合并为 `4×4` 个双线性采样点（每个采样点正好落在该格 `2×2` 纹素的公共角点上，不会跨到相邻探针的图块），采样点方向为常量数组 `kOctaCellDirs[16]`。
-4. 每个采样点的权重为 `max(0, d_k·n_local) · smoothstep(-0.13, 0.13, d_k·n_local)`：前者是余弦核本身，后者让跨越像素法线地平线的格平滑过渡。
-
-$$E(n) = \frac{2\pi}{16}\sum_{k=0}^{15} L_k \cdot \max(0, d_k \cdot n) \cdot \mathrm{smoothstep}(-0.13,\,0.13,\,d_k \cdot n)$$
-
-当 `n = N_probe` 时，该式等于 `(2π/64)·Σ L_i·cosθ_i`，即同一组样本的无偏余弦加权估计，因此平面上与标量基线一致。
-
-> [!WARNING]
-> 实现过程中的两个错误（均已修正，记录于实验报告 ADR-016）：初版把最内圈采样点放在了相邻探针图块的边界上；更关键的是初版的权重只有 `smoothstep` 而漏乘了余弦本身，导致能量翻倍（暗室亮度 `3.9 → 8.8`，墙面经色调映射约 `+13%`）。权重之和应为 `Σ d_k·n = 8`（`n = N` 时），而不是 `16`。
-
-## 4. 与其他模式的关系
-
-- `Octa = 1` 时强制 `bUseL1SH = false`；两者都是方向性存储，不能同时开启。
-- 标量路径在 Octa 模式下仍然运行（`ProbeIrradiance`、`FilterScreenProbes`、`BuildScreenProbeMipmap`），作为无有效探针时的兜底。
-- `HalfRes = 1` 时 `Integrate` 在半分辨率执行，`Composite` 的双边上采样不含方向调制（Spec 003 的 1-tap L1 SH 调制不适用于 Octa）。
-- 诊断开关 `r.BrickGI.UniformSampling 1` 让标量探针改用均匀采样 + 显式余弦权重，用于隔离「采样方式」与「方向重建」两个因素。
+1. **25% 偶像素锚点快速路径**：当 `((LocalPx.x | LocalPx.y) & 1u) == 0u` 时直接 1-tap 读取 `PrevIndirectHistoryTex[LocalPx >> 1]` 返回，跳过整个 2×2 双边循环与额外法线解码，既零模糊又减载 25%；
+2. **消除冗余深度读取**：当 `NormalDecodeMode == 1 | 2`（Desktop SM6 与 Mobile Deferred 直接由 `GBufferA` 解码法线）时，不再执行 4 次冗余的全分辨率 `SceneDepthTex.Load`；
+3. **深度 + 法线双校验的 1-tap 方向调制**：半分辨率双边上采样后，仅当 `dot(FullNorm, AvgHalfNorm) < 0.995` 且目标探针满足 `ProbeDRel < 0.08 && dot(FullNorm, ProbeNS.xyz) > 0.25` 时，执行 1-tap `E(FullNorm) / E(AvgHalfNorm)` 调制（同时支持 `BRICKGI_L1_SH` 与 `BRICKGI_OCTA`），防止跨物体轮廓误借背景探针导致亮边。
