@@ -40,6 +40,8 @@ void ABrickGITestHarness::BeginPlay()
 	Super::BeginPlay();
 
 	CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+	SphereMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+	CylinderMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
 	BaseShapeMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
 
 	if (GMaxRHIFeatureLevel <= ERHIFeatureLevel::ES3_1)
@@ -91,10 +93,16 @@ void ABrickGITestHarness::BeginPlay()
 	}
 
 	const bool bABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIABTest"));
-	bBenchEnabled = bABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
+	const bool bBrixelABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIBrixelABTest"));
+	bBenchEnabled = bABTest || bBrixelABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
 	if (bBenchEnabled)
 	{
-		if (bABTest)
+		if (bBrixelABTest)
+		{
+			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_BrixelAB"), FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
+		else if (bABTest)
 		{
 			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_AB"), FeatureLevelTag);
 			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
@@ -114,8 +122,13 @@ void ABrickGITestHarness::BeginPlay()
 		}
 
 		UE_LOG(LogBrickGIBench, Display, TEXT("BrickGI Automated %s ENABLED (%s). Output: %s"),
-			bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark"), *FeatureLevelTag, *BenchOutputDir);
-		if (bABTest)
+			bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark")),
+			*FeatureLevelTag, *BenchOutputDir);
+		if (bBrixelABTest)
+		{
+			BuildBrixelizerABSequence();
+		}
+		else if (bABTest)
 		{
 			BuildVoxelRTABSequence();
 		}
@@ -690,6 +703,211 @@ void ABrickGITestHarness::BuildVoxelRTABSequence()
 	{
 		ExecCmd(TEXT("BrickGI.DumpStats"));
 		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_AB_COMPLETE (%s) ==="), *FeatureLevelTag);
+		FPlatformMisc::RequestExit(false);
+	});
+}
+
+void ABrickGITestHarness::SpawnCurvedNormalDetailProps()
+{
+	auto SpawnProp = [this](const FString& Label, UStaticMesh* Mesh, const FVector& Loc, const FVector& Scale)
+	{
+		if (!Mesh) return;
+		UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(this, *Label);
+		Comp->SetStaticMesh(Mesh);
+		Comp->SetMobility(EComponentMobility::Movable);
+		Comp->SetWorldLocation(Loc);
+		Comp->SetWorldScale3D(Scale);
+		Comp->SetCastShadow(true);
+		if (BaseShapeMat)
+		{
+			UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(BaseShapeMat, this);
+			MID->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.85f, 0.85f, 0.85f));
+			MID->SetScalarParameterValue(TEXT("Roughness"), 0.92f);
+			Comp->SetMaterial(0, MID);
+		}
+		Comp->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepWorldTransform);
+		Comp->RegisterComponent();
+	};
+
+	// Central matte white sphere + twin fine cylinders right between Zone 1 red (-Y) & green (+Y) walls
+	// Tests full 180-degree directional normal shading within small Screen Probe tiles!
+	SpawnProp(TEXT("Brixel_CenterSphere"), SphereMesh, FVector(20.0, 0.0, 155.0), FVector(1.35, 1.35, 1.35));
+	SpawnProp(TEXT("Brixel_CylL"), CylinderMesh, FVector(-55.0, -45.0, 95.0), FVector(0.32, 0.32, 1.70));
+	SpawnProp(TEXT("Brixel_CylR"), CylinderMesh, FVector(-55.0,  45.0, 95.0), FVector(0.32, 0.32, 1.70));
+}
+
+void ABrickGITestHarness::BuildBrixelizerABSequence()
+{
+	BenchSteps.Reset();
+
+	auto AddStep = [this](const FString& Name, int32 WaitFrames, TFunction<void()> Action)
+	{
+		BenchSteps.Add({ Name, WaitFrames, MoveTemp(Action) });
+	};
+
+	// Warmup Zone 1 Cornell Box so multi-bounce BrickGI radiosity is 100% converged
+	AddStep(TEXT("Brixel_Warmup"), 55, [this]()
+	{
+		ConfigureCamera(FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), 82.0f);
+		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+		SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), 1);
+		SetCVarInt(TEXT("r.BrickGI.L1SH"), 0);
+		SetCVarInt(TEXT("r.BrickGI.HalfRes"), 0);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+	});
+
+	struct FBrixelMode
+	{
+		const TCHAR* Tag;
+		int32 L1SH;
+		int32 HalfRes;
+	};
+	const FBrixelMode Modes[4] = {
+		{ TEXT("M0_Base"),    0, 0 },
+		{ TEXT("M1_L1SH"),    1, 0 },
+		{ TEXT("M2_Half"),    0, 1 },
+		{ TEXT("M3_FullOpt"), 1, 1 }
+	};
+
+	// ---- PART A: ZONE 1 CORNELL 4-WAY ABLATION (VRAM + ProfileGPU + Visual Parity) ----
+	for (const FBrixelMode& M : Modes)
+	{
+		const FString Tag(M.Tag);
+		const int32 L1 = M.L1SH;
+		const int32 HR = M.HalfRes;
+		AddStep(FString::Printf(TEXT("Z1_%s_Prep"), *Tag), 24, [this, L1, HR]()
+		{
+			SetCVarInt(TEXT("r.BrickGI.L1SH"), L1);
+			SetCVarInt(TEXT("r.BrickGI.HalfRes"), HR);
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		});
+		AddStep(FString::Printf(TEXT("Z1_%s_Stats"), *Tag), 4, [this, Tag]()
+		{
+			UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_VRAM_MARKER: %s ==="), *Tag);
+			ExecCmd(TEXT("BrickGI.DumpStats"));
+		});
+		for (int32 s = 1; s <= 3; ++s)
+		{
+			AddStep(FString::Printf(TEXT("Z1_%s_Prof%d"), *Tag, s), 6, [this, Tag, s]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_MARKER: Z1_%s_S%d ==="), *Tag, s);
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+		AddStep(FString::Printf(TEXT("Z1_%s_CapFinal"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Z1_Final"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Z1_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+		AddStep(FString::Printf(TEXT("Z1_%s_CapIndir"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Z1_Indirect"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Z1_%s_ExitIndir"), *Tag), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	// ---- PART B: TEMPORAL STABILITY CHECK ON M3_FullOpt (8 consecutive frames, DebugView 1) ----
+	AddStep(TEXT("M3_Stab_Prep"), 16, [this]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.L1SH"), 1);
+		SetCVarInt(TEXT("r.BrickGI.HalfRes"), 1);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 1);
+	});
+	for (int32 t = 0; t < 8; ++t)
+	{
+		AddStep(FString::Printf(TEXT("M3_Stab_T%d"), t), 2, [this, t]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("M3_Stab_T%d"), t));
+		});
+	}
+	AddStep(TEXT("M3_Stab_Exit"), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+
+	// ---- PART C: CURVED-NORMAL DIRECTIONAL DETAIL TEST (M0_Base vs M1_L1SH vs M3_FullOpt) ----
+	AddStep(TEXT("Curved_Spawn"), 14, [this]()
+	{
+		SpawnCurvedNormalDetailProps();
+		ConfigureCamera(FVector(-250, 0, 165), FRotator(-6.0f, 0.0f, 0.0f), 74.0f);
+	});
+	const FBrixelMode CurvedModes[3] = {
+		{ TEXT("M0_Base"),    0, 0 },
+		{ TEXT("M1_L1SH"),    1, 0 },
+		{ TEXT("M3_FullOpt"), 1, 1 }
+	};
+	for (const FBrixelMode& M : CurvedModes)
+	{
+		const FString Tag(M.Tag);
+		const int32 L1 = M.L1SH;
+		const int32 HR = M.HalfRes;
+		AddStep(FString::Printf(TEXT("Curved_%s_Prep"), *Tag), 22, [this, L1, HR]()
+		{
+			SetCVarInt(TEXT("r.BrickGI.L1SH"), L1);
+			SetCVarInt(TEXT("r.BrickGI.HalfRes"), HR);
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		});
+		AddStep(FString::Printf(TEXT("Curved_%s_CapFinal"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Curved_Final"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Curved_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+		AddStep(FString::Printf(TEXT("Curved_%s_CapIndir"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Curved_Indirect"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Curved_%s_ExitIndir"), *Tag), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	// ---- PART D: ZONE 4 MULTI-PILLAR CORRIDOR (4-Way Ablation ProfileGPU + Edge Parity) ----
+	AddStep(TEXT("Z4_Move"), 16, [this]()
+	{
+		ConfigureCamera(FVector(920, 1420, 175), FRotator(-4.0f, 0.0f, 0.0f), 78.0f);
+	});
+	for (const FBrixelMode& M : Modes)
+	{
+		const FString Tag(M.Tag);
+		const int32 L1 = M.L1SH;
+		const int32 HR = M.HalfRes;
+		AddStep(FString::Printf(TEXT("Z4_%s_Prep"), *Tag), 20, [this, L1, HR]()
+		{
+			SetCVarInt(TEXT("r.BrickGI.L1SH"), L1);
+			SetCVarInt(TEXT("r.BrickGI.HalfRes"), HR);
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		});
+		for (int32 s = 1; s <= 3; ++s)
+		{
+			AddStep(FString::Printf(TEXT("Z4_%s_Prof%d"), *Tag, s), 6, [this, Tag, s]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_MARKER: Z4_%s_S%d ==="), *Tag, s);
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+		AddStep(FString::Printf(TEXT("Z4_%s_CapFinal"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Z4_Final"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Z4_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+		AddStep(FString::Printf(TEXT("Z4_%s_CapIndir"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Z4_Indirect"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Z4_%s_ExitIndir"), *Tag), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	// ---- PART E: ZONE 2 0.5m THIN-WALL ANTI-LEAK WITH M3_FullOpt ----
+	AddStep(TEXT("Z2_M3_Prep"), 20, [this]()
+	{
+		ConfigureCamera(FVector(180, 1400, 180), FRotator(-6.0f, 180.0f, 0.0f), 82.0f);
+		SetCVarInt(TEXT("r.BrickGI.L1SH"), 1);
+		SetCVarInt(TEXT("r.BrickGI.HalfRes"), 1);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+	});
+	AddStep(TEXT("Z2_M3_Cap"), 4, [this]() { RequestBenchScreenshot(TEXT("M3_FullOpt_Z2_AntiLeak")); });
+
+	AddStep(TEXT("Brixel_Finish"), 6, [this]()
+	{
+		ExecCmd(TEXT("BrickGI.DumpStats"));
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_BRIXEL_AB_COMPLETE (%s) ==="), *FeatureLevelTag);
 		FPlatformMisc::RequestExit(false);
 	});
 }

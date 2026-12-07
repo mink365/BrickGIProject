@@ -44,9 +44,17 @@ private:
 	};
 	void BuildBenchmarkSequence();
 	void BuildVoxelRTABSequence();
+	void BuildBrixelizerABSequence();
+	void SpawnCurvedNormalDetailProps();
 
 	UPROPERTY()
 	TObjectPtr<UStaticMesh> CubeMesh;
+
+	UPROPERTY()
+	TObjectPtr<UStaticMesh> SphereMesh;
+
+	UPROPERTY()
+	TObjectPtr<UStaticMesh> CylinderMesh;
 
 	UPROPERTY()
 	TObjectPtr<UMaterialInterface> BaseShapeMat;

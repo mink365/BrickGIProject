@@ -10,6 +10,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **001** | **MobileBrickGI（UE 5.8.4 移动端纯动态体素全局光照插件）** | `Implemented & Verified` | UE 5.8.4 (`ES3_1` + `SM6`) | 基线已提交 `v0.1.0-verified` | [001-mobile-brickgi/spec.md](./001-mobile-brickgi/spec.md) |
 | **002** | **VoxelRT 启发式无除法整数 HDDA 与 256 KB 叶子层位图优化实验** | `Implemented & Verified` | UE 5.8.4 (`ES3_1` + `SM6`) | Round 3 双端验收通过 (`v0.2.0-voxelrt-ab`) | [002-voxelrt-hdda-optimization/spec.md](./002-voxelrt-hdda-optimization/spec.md) |
+| **003** | **Brixelizer GI 启发式 L1 SH 方向探针与半分辨率双边上采样** | `Implemented & Verified`（AC 3 / 5 通过，AC-3 部分通过，AC-4 未证实） | UE 5.8.4 (`ES3_1` + `SM6`) | A/B 双端实测完成 (`v0.3.0-brixel-ab`) | [003-brixelizer-l1sh-halfres/spec.md](./003-brixelizer-l1sh-halfres/spec.md) |
 
 ---
 
