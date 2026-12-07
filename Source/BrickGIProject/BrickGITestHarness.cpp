@@ -95,10 +95,16 @@ void ABrickGITestHarness::BeginPlay()
 	const bool bABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIABTest"));
 	const bool bBrixelABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIBrixelABTest"));
 	const bool bOctaABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIOctaABTest"));
-	bBenchEnabled = bABTest || bBrixelABTest || bOctaABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
+	const bool bOctaOptABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIOctaOptABTest"));
+	bBenchEnabled = bABTest || bBrixelABTest || bOctaABTest || bOctaOptABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
 	if (bBenchEnabled)
 	{
-		if (bOctaABTest)
+		if (bOctaOptABTest)
+		{
+			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_OctaOptAB"), FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
+		else if (bOctaABTest)
 		{
 			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_OctaAB"), FeatureLevelTag);
 			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
@@ -128,9 +134,13 @@ void ABrickGITestHarness::BeginPlay()
 		}
 
 		UE_LOG(LogBrickGIBench, Display, TEXT("BrickGI Automated %s ENABLED (%s). Output: %s"),
-			bOctaABTest ? TEXT("Octa Direction-Level Probe A/B Test") : (bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark"))),
+			bOctaOptABTest ? TEXT("Octa Lumen-Opt (SH3+Stochastic) A/B Test") : (bOctaABTest ? TEXT("Octa Direction-Level Probe A/B Test") : (bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark")))),
 			*FeatureLevelTag, *BenchOutputDir);
-		if (bOctaABTest)
+		if (bOctaOptABTest)
+		{
+			BuildOctaOptABSequence();
+		}
+		else if (bOctaABTest)
 		{
 			BuildBrixelizerABSequence(true);
 		}
@@ -986,6 +996,171 @@ void ABrickGITestHarness::BuildBrixelizerABSequence(bool bOctaSuite)
 	{
 		ExecCmd(TEXT("BrickGI.DumpStats"));
 		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_BRIXEL_AB_COMPLETE (%s) ==="), *FeatureLevelTag);
+		FPlatformMisc::RequestExit(false);
+	});
+}
+
+void ABrickGITestHarness::BuildOctaOptABSequence()
+{
+	BenchSteps.Reset();
+
+	auto AddStep = [this](const FString& Name, int32 WaitFrames, TFunction<void()> Action)
+	{
+		BenchSteps.Add({ Name, WaitFrames, MoveTemp(Action) });
+	};
+
+	struct FOctaOptMode
+	{
+		const TCHAR* Tag;
+		int32 Octa;
+		int32 HalfRes;
+		int32 SHConv;
+		int32 Stoch;
+	};
+	const FOctaOptMode Modes[6] = {
+		{ TEXT("M0_Base"),     0, 0, 0, 0 },
+		{ TEXT("O0_OctaV2"),   1, 0, 0, 0 },
+		{ TEXT("O1_SHConv"),   1, 0, 1, 0 },
+		{ TEXT("O2_Stoch"),    1, 0, 0, 1 },
+		{ TEXT("O3_BothFull"), 1, 0, 1, 1 },
+		{ TEXT("O4_BothHalf"), 1, 1, 1, 1 }
+	};
+
+	auto ApplyMode = [this](const FOctaOptMode& M)
+	{
+		SetCVarInt(TEXT("r.BrickGI.L1SH"), 0);
+		SetCVarInt(TEXT("r.BrickGI.Octa"), M.Octa);
+		SetCVarInt(TEXT("r.BrickGI.HalfRes"), M.HalfRes);
+		SetCVarInt(TEXT("r.BrickGI.OctaSHConv"), M.SHConv);
+		SetCVarInt(TEXT("r.BrickGI.OctaStochastic"), M.Stoch);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+	};
+
+	// Warmup Zone 1 Cornell Box
+	AddStep(TEXT("OctaOpt_Warmup"), 55, [this, ApplyMode, M0 = Modes[0]]()
+	{
+		ConfigureCamera(FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), 82.0f);
+		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+		SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), 1);
+		ApplyMode(M0);
+	});
+
+	// ---- PART A: ZONE 1 6-WAY ABLATION ----
+	for (const FOctaOptMode& M : Modes)
+	{
+		const FString Tag(M.Tag);
+		AddStep(FString::Printf(TEXT("Z1_%s_Prep"), *Tag), 24, [ApplyMode, M]() { ApplyMode(M); });
+		for (int32 s = 1; s <= 3; ++s)
+		{
+			AddStep(FString::Printf(TEXT("Z1_%s_Prof%d"), *Tag, s), 6, [this, Tag, s]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_MARKER: Z1_%s_S%d ==="), *Tag, s);
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+		AddStep(FString::Printf(TEXT("Z1_%s_CapFinal"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Z1_Final"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Z1_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+		AddStep(FString::Printf(TEXT("Z1_%s_CapIndir"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Z1_Indirect"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Z1_%s_ExitIndir"), *Tag), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	// ---- PART B: TEMPORAL STABILITY (8 frames each on O2_Stoch & O4_BothHalf, DebugView 1) ----
+	const FOctaOptMode StabModes[2] = { Modes[3], Modes[5] };
+	for (const FOctaOptMode& SM : StabModes)
+	{
+		const FString Tag(SM.Tag);
+		AddStep(FString::Printf(TEXT("%s_Stab_Prep"), *Tag), 20, [this, ApplyMode, SM]()
+		{
+			ApplyMode(SM);
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 1);
+		});
+		for (int32 t = 0; t < 8; ++t)
+		{
+			AddStep(FString::Printf(TEXT("%s_Stab_T%d"), *Tag, t), 2, [this, Tag, t]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("%s_Stab_T%d"), *Tag, t));
+			});
+		}
+		AddStep(FString::Printf(TEXT("%s_Stab_Exit"), *Tag), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	// ---- PART C: CURVED SPHERE + SUB-PROBE RELIEF ----
+	const FOctaOptMode DetailModes[5] = { Modes[0], Modes[1], Modes[2], Modes[4], Modes[5] };
+	AddStep(TEXT("Curved_Spawn"), 14, [this]()
+	{
+		SpawnCurvedNormalDetailProps();
+		ConfigureCamera(FVector(-250, 0, 165), FRotator(-6.0f, 0.0f, 0.0f), 74.0f);
+	});
+	for (const FOctaOptMode& M : DetailModes)
+	{
+		const FString Tag(M.Tag);
+		AddStep(FString::Printf(TEXT("Curved_%s_Prep"), *Tag), 22, [ApplyMode, M]() { ApplyMode(M); });
+		AddStep(FString::Printf(TEXT("Curved_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+		AddStep(FString::Printf(TEXT("Curved_%s_CapIndir"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Curved_Indirect"), *Tag));
+		});
+		AddStep(FString::Printf(TEXT("Curved_%s_ExitIndir"), *Tag), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	AddStep(TEXT("Relief_Spawn"), 14, [this]()
+	{
+		SpawnSubProbeReliefProps();
+		ConfigureCamera(FVector(95, 0, 220), FRotator(0.0f, 0.0f, 0.0f), 74.0f);
+	});
+	for (const FOctaOptMode& M : DetailModes)
+	{
+		const FString Tag(M.Tag);
+		AddStep(FString::Printf(TEXT("Relief_%s_Prep"), *Tag), 22, [ApplyMode, M]() { ApplyMode(M); });
+		AddStep(FString::Printf(TEXT("Relief_%s_CapFinal"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Relief_Final"), *Tag));
+		});
+	}
+
+	// ---- PART D: ZONE 4 6-WAY ABLATION ----
+	AddStep(TEXT("Z4_Move"), 16, [this]()
+	{
+		ConfigureCamera(FVector(920, 1420, 175), FRotator(-4.0f, 0.0f, 0.0f), 78.0f);
+	});
+	for (const FOctaOptMode& M : Modes)
+	{
+		const FString Tag(M.Tag);
+		AddStep(FString::Printf(TEXT("Z4_%s_Prep"), *Tag), 20, [ApplyMode, M]() { ApplyMode(M); });
+		for (int32 s = 1; s <= 3; ++s)
+		{
+			AddStep(FString::Printf(TEXT("Z4_%s_Prof%d"), *Tag, s), 6, [this, Tag, s]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_MARKER: Z4_%s_S%d ==="), *Tag, s);
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+		AddStep(FString::Printf(TEXT("Z4_%s_CapFinal"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_Z4_Final"), *Tag));
+		});
+	}
+
+	// ---- PART E: ZONE 2 ANTI-LEAK ON O4_BothHalf ----
+	AddStep(TEXT("Z2_O4_Prep"), 20, [this, ApplyMode, M5 = Modes[5]]()
+	{
+		ConfigureCamera(FVector(180, 1400, 180), FRotator(-6.0f, 180.0f, 0.0f), 82.0f);
+		ApplyMode(M5);
+	});
+	AddStep(TEXT("Z2_O4_Cap"), 4, [this]() { RequestBenchScreenshot(TEXT("O4_BothHalf_Z2_AntiLeak")); });
+
+	AddStep(TEXT("OctaOpt_Finish"), 6, [this]()
+	{
+		ExecCmd(TEXT("BrickGI.DumpStats"));
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_OCTAOPT_AB_COMPLETE (%s) ==="), *FeatureLevelTag);
 		FPlatformMisc::RequestExit(false);
 	});
 }

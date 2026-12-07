@@ -45,6 +45,7 @@ private:
 	void BuildBenchmarkSequence();
 	void BuildVoxelRTABSequence();
 	void BuildBrixelizerABSequence(bool bOctaSuite = false);
+	void BuildOctaOptABSequence();
 	void SpawnCurvedNormalDetailProps();
 	void SpawnSubProbeReliefProps();
 
