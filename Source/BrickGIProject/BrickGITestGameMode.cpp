@@ -6,7 +6,15 @@
 
 ABrickGITestGameMode::ABrickGITestGameMode()
 {
-	DefaultPawnClass = FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench")) ? nullptr : ADefaultPawn::StaticClass();
+	const bool bAutomated = FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench")) ||
+		FParse::Param(FCommandLine::Get(), TEXT("BrickGIABTest")) ||
+		FParse::Param(FCommandLine::Get(), TEXT("BrickGIBrixelABTest")) ||
+		FParse::Param(FCommandLine::Get(), TEXT("BrickGIOctaABTest")) ||
+		FParse::Param(FCommandLine::Get(), TEXT("BrickGIOctaOptABTest")) ||
+		FParse::Param(FCommandLine::Get(), TEXT("BrickGIAdaptiveABTest")) ||
+		FParse::Param(FCommandLine::Get(), TEXT("BrickGISponzaTest")) ||
+		FParse::Param(FCommandLine::Get(), TEXT("BrickGIHwVoxABTest"));
+	DefaultPawnClass = bAutomated ? nullptr : ADefaultPawn::StaticClass();
 }
 
 void ABrickGITestGameMode::BeginPlay()

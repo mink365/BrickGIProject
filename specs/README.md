@@ -13,6 +13,7 @@
 | **003** | **Brixelizer GI 启发式 L1 SH 方向探针与半分辨率双边上采样** | `Implemented & Verified`（AC 3 / 5 通过，AC-3 部分通过，AC-4 未证实） | UE 5.8.4 (`ES3_1` + `SM6`) | A/B 双端实测完成 (`v0.3.0-brixel-ab`) | [003-brixelizer-l1sh-halfres/spec.md](./003-brixelizer-l1sh-halfres/spec.md) |
 | **004** | **世界空间预积分八面体辐照度探针（`r.BrickGI.Octa` v2 + SH3/Stochastic 优化）** | `Implemented & Verified`（AC-1 / 2 / 5 通过；SH3 预卷积 + `2×2` 随机 1-probe 使 `Integrate` 降至 `0.017 ms`，全链逼近标量基线） | UE 5.8.4 (`ES3_1` + `SM6`) | v2 与 Lumen 启发优化实测完成 (`v0.4.2-octa-lumen-opts`) | [004-octa-directional-probes/spec.md](./004-octa-directional-probes/spec.md) |
 | **005** | **移动端友好型 Lumen Adaptive Screen Probes（`r.BrickGI.AdaptiveProbes`）** | `Implemented & Verified`（AC 5 / 5 全部通过；100% 1D Buffer 原子 + `≤ 6` UAV + `DispatchIndirect`；彻底修复浮雕墙 `16 px` 斑块，`P90-P10` `+31.5%~+34.7%` 超越标量基线；3 Pass 仅 `0.009–0.014 ms`） | UE 5.8.4 (`ES3_1` + `SM6`) | 双端 5 模式实测验收通过 (`v0.5.0-adaptive-probes`) | [005-lumen-adaptive-probes/spec.md](./005-lumen-adaptive-probes/spec.md) |
+| **006** | **零引擎源码修改的三轴硬件光栅化体素化（`r.BrickGI.HwVoxelize` + Crytek Sponza 测试场）** | `Implemented & Verified`（AC 5 / 5 全部通过；0 行引擎修改、零 GS、零 CPU 顶点拷贝；完整 UE Material Graph 逐像素贴图/AlphaTest/Substrate PBR；Sponza 活跃体素化 `-28.8%~-36.8%`，Zone 3 动态 `-31.0%~-46.0%`） | UE 5.8.4 (`ES3_1` + `SM6`) | Sponza + Test 双场景双端实测验收通过 (`v0.6.0-hw-voxelizer`) | [006-hw-3axis-voxelization/spec.md](./006-hw-3axis-voxelization/spec.md) |
 
 ---
 

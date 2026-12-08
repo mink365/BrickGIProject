@@ -36,3 +36,5 @@ Thumbs.db
 *.dmp
 __pycache__/
 *.pyc
+RawAssets/
+Content/Sponza/

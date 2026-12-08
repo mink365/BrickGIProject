@@ -23,6 +23,9 @@
 #include "Misc/Paths.h"
 #include "RHI.h"
 #include "UnrealClient.h"
+#if WITH_EDITOR
+#include "ShaderCompiler.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogBrickGIBench, Log, All);
 
@@ -69,7 +72,7 @@ void ABrickGITestHarness::BeginPlay()
 		{
 			continue;
 		}
-		if (SMA->Tags.Contains(FName(TEXT("Z1_Floor"))))
+		if (SMA->Tags.Contains(FName(TEXT("Z1_Floor"))) || SMA->Tags.Contains(FName(TEXT("SponzaGeometry"))))
 		{
 			bHasPersistentScene = true;
 		}
@@ -97,10 +100,35 @@ void ABrickGITestHarness::BeginPlay()
 	const bool bOctaABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIOctaABTest"));
 	const bool bOctaOptABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIOctaOptABTest"));
 	const bool bAdaptiveABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIAdaptiveABTest"));
-	bBenchEnabled = bABTest || bBrixelABTest || bOctaABTest || bOctaOptABTest || bAdaptiveABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
+	const bool bSponzaTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGISponzaTest"));
+	const bool bHwVoxABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIHwVoxABTest"));
+	bBenchEnabled = bABTest || bBrixelABTest || bOctaABTest || bOctaOptABTest || bAdaptiveABTest || bSponzaTest || bHwVoxABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
 	if (bBenchEnabled)
 	{
-		if (bAdaptiveABTest)
+		if (bHwVoxABTest)
+		{
+			bool bIsSponzaMap = false;
+			for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
+			{
+				if (*It && (*It)->Tags.Contains(FName(TEXT("SponzaGeometry"))))
+				{
+					bIsSponzaMap = true;
+					break;
+				}
+			}
+			BenchOutputDir = FPaths::Combine(
+				FPaths::ProjectSavedDir(),
+				TEXT("Screenshots"),
+				bIsSponzaMap ? TEXT("BrickGI_HwVoxAB_Sponza") : TEXT("BrickGI_HwVoxAB_Test"),
+				FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
+		else if (bSponzaTest)
+		{
+			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_Sponza"), FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
+		else if (bAdaptiveABTest)
 		{
 			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_AdaptiveAB"), FeatureLevelTag);
 			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
@@ -140,9 +168,17 @@ void ABrickGITestHarness::BeginPlay()
 		}
 
 		UE_LOG(LogBrickGIBench, Display, TEXT("BrickGI Automated %s ENABLED (%s). Output: %s"),
-			bAdaptiveABTest ? TEXT("Spec 005 Adaptive Probes A/B Test") : (bOctaOptABTest ? TEXT("Octa Lumen-Opt (SH3+Stochastic) A/B Test") : (bOctaABTest ? TEXT("Octa Direction-Level Probe A/B Test") : (bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark"))))),
+			bHwVoxABTest ? TEXT("Spec 006 3-Axis HW Voxelizer A/B Test") : (bSponzaTest ? TEXT("Crytek Sponza GI Test") : (bAdaptiveABTest ? TEXT("Spec 005 Adaptive Probes A/B Test") : (bOctaOptABTest ? TEXT("Octa Lumen-Opt (SH3+Stochastic) A/B Test") : (bOctaABTest ? TEXT("Octa Direction-Level Probe A/B Test") : (bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark"))))))),
 			*FeatureLevelTag, *BenchOutputDir);
-		if (bAdaptiveABTest)
+		if (bHwVoxABTest)
+		{
+			BuildHwVoxABSequence();
+		}
+		else if (bSponzaTest)
+		{
+			BuildSponzaBenchSequence();
+		}
+		else if (bAdaptiveABTest)
 		{
 			BuildAdaptiveABSequence();
 		}
@@ -391,6 +427,14 @@ void ABrickGITestHarness::ConfigureCamera(const FVector& Location, const FRotato
 }
 
 void ABrickGITestHarness::SetCVarInt(const TCHAR* Name, int32 Value)
+{
+	if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
+	{
+		Var->Set(Value, ECVF_SetByCode);
+	}
+}
+
+void ABrickGITestHarness::SetCVarFloat(const TCHAR* Name, float Value)
 {
 	if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
 	{
@@ -1351,6 +1395,455 @@ void ABrickGITestHarness::BuildAdaptiveABSequence()
 		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_ADAPTIVE_AB_COMPLETE (%s) ==="), *FeatureLevelTag);
 		FPlatformMisc::RequestExit(false);
 	});
+}
+
+void ABrickGITestHarness::BuildSponzaBenchSequence()
+{
+	BenchSteps.Reset();
+	auto AddStep = [this](const FString& Name, int32 WaitFrames, TFunction<void()> Action)
+	{
+		BenchSteps.Add({ Name, WaitFrames, MoveTemp(Action) });
+	};
+
+	struct FSponzaMode
+	{
+		const TCHAR* Tag;
+		int32 Octa;
+		int32 SHConv;
+		int32 Stoch;
+		int32 HalfRes;
+		int32 Adaptive;
+	};
+	const FSponzaMode Modes[4] = {
+		{ TEXT("S0_ScalarBase"),        0, 0, 0, 0, 0 },
+		{ TEXT("S1_ScalarHalf"),        0, 0, 0, 1, 0 },
+		{ TEXT("S2_OctaStochAdapt"),    1, 1, 1, 0, 1 },
+		{ TEXT("S3_OctaStochAdaptHalf"),1, 1, 1, 1, 1 },
+	};
+
+	auto ApplyMode = [this](const FSponzaMode& M)
+	{
+		SetCVarInt(TEXT("r.BrickGI.L1SH"), 0);
+		SetCVarInt(TEXT("r.BrickGI.Octa"), M.Octa);
+		SetCVarInt(TEXT("r.BrickGI.OctaSHConv"), M.SHConv);
+		SetCVarInt(TEXT("r.BrickGI.OctaStochastic"), M.Stoch);
+		SetCVarInt(TEXT("r.BrickGI.HalfRes"), M.HalfRes);
+		SetCVarInt(TEXT("r.BrickGI.AdaptiveProbes"), M.Adaptive);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+	};
+
+	struct FSponzaCam
+	{
+		const TCHAR* Tag;
+		FVector Loc;
+		FRotator Rot; // C++ FRotator(Pitch, Yaw, Roll)
+		float FOV;
+	};
+	const FSponzaCam Cams[4] = {
+		{ TEXT("Cam1_Atrium"),    FVector(-950.0,   0.0, 220.0), FRotator( -4.0f,   0.0f, 0.0f), 78.0f },
+		{ TEXT("Cam2_Curtains"),  FVector(-320.0, 120.0, 200.0), FRotator( -2.0f, -35.0f, 0.0f), 74.0f },
+		{ TEXT("Cam3_Colonnade"), FVector(-520.0, 320.0, 185.0), FRotator( -2.0f, -38.0f, 0.0f), 78.0f },
+		{ TEXT("Cam4_Gallery"),   FVector(-720.0, 290.0, 560.0), FRotator(-16.0f, -28.0f, 0.0f), 78.0f },
+	};
+
+	// Warmup: voxelize entire ~30m Crytek Sponza at 25cm voxels (1 brick = 2m) and converge multi-bounce radiosity
+	AddStep(TEXT("Sponza_Warmup"), 65, [this, ApplyMode, M2 = Modes[2], C0 = Cams[0]]()
+	{
+		ConfigureCamera(C0.Loc, C0.Rot, C0.FOV);
+		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+		SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), 1);
+		SetCVarFloat(TEXT("r.BrickGI.VoxelSizeCm"), 25.0f);
+		SetCVarFloat(TEXT("r.BrickGI.SkyIntensity"), 2.5f);
+		SetCVarFloat(TEXT("r.BrickGI.IndirectIntensity"), 1.6f);
+		SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 64);
+		SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 96);
+		ApplyMode(M2);
+	});
+
+	// Restore steady-state budgets for honest profiling
+	AddStep(TEXT("Sponza_SteadyBudget"), 12, [this]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 15);
+		SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 32);
+	});
+
+	// ---- PART A: Cam1_Atrium 4-MODE BENCHMARK (VRAM + ProfileGPU x3 + Direct/Final/Indirect/Voxel) ----
+	AddStep(TEXT("Cam1_Direct_Prep"), 10, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 4); });
+	AddStep(TEXT("Cam1_Direct_Cap"),  4,  [this]() { RequestBenchScreenshot(TEXT("Cam1_Atrium_DirectOnly")); });
+
+	for (const FSponzaMode& M : Modes)
+	{
+		const FString Tag(M.Tag);
+		AddStep(FString::Printf(TEXT("Cam1_%s_Prep"), *Tag), 24, [ApplyMode, M]() { ApplyMode(M); });
+		AddStep(FString::Printf(TEXT("Cam1_%s_Stats"), *Tag), 4, [this, Tag]()
+		{
+			UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_STATS: %s ==="), *Tag);
+			ExecCmd(TEXT("BrickGI.DumpStats"));
+		});
+		for (int32 s = 1; s <= 3; ++s)
+		{
+			AddStep(FString::Printf(TEXT("Cam1_%s_Prof%d"), *Tag, s), 6, [this, Tag, s]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_MARKER: Cam1_%s_S%d ==="), *Tag, s);
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+		AddStep(FString::Printf(TEXT("Cam1_%s_CapFinal"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("Cam1_Atrium_%s_Final"), *Tag));
+		});
+		if (Tag == TEXT("S2_OctaStochAdapt"))
+		{
+			AddStep(TEXT("Cam1_S2_Indir"), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+			AddStep(TEXT("Cam1_S2_CapIndir"), 4, [this]() { RequestBenchScreenshot(TEXT("Cam1_Atrium_S2_IndirectOnly")); });
+			AddStep(TEXT("Cam1_S2_Voxel"), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 2); });
+			AddStep(TEXT("Cam1_S2_CapVoxel"), 4, [this]() { RequestBenchScreenshot(TEXT("Cam1_Atrium_S2_Voxel6Face")); });
+			AddStep(TEXT("Cam1_S2_Exit"), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+		}
+	}
+
+	// ---- PART B: Cam2_Curtains & Cam3_Colonnade (DirectOnly vs S2_OctaStochAdapt Final & Indirect) ----
+	for (int32 ci = 1; ci <= 2; ++ci)
+	{
+		const FSponzaCam C = Cams[ci];
+		const FString CTag(C.Tag);
+		AddStep(FString::Printf(TEXT("%s_MoveDirect"), *CTag), 16, [this, C]()
+		{
+			ConfigureCamera(C.Loc, C.Rot, C.FOV);
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 4);
+		});
+		AddStep(FString::Printf(TEXT("%s_CapDirect"), *CTag), 4, [this, CTag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_DirectOnly"), *CTag));
+		});
+		AddStep(FString::Printf(TEXT("%s_S2_Prep"), *CTag), 24, [ApplyMode, M2 = Modes[2]]() { ApplyMode(M2); });
+		AddStep(FString::Printf(TEXT("%s_S2_CapFinal"), *CTag), 4, [this, CTag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_S2_OctaStochAdapt_Final"), *CTag));
+		});
+		AddStep(FString::Printf(TEXT("%s_S2_Indir"), *CTag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+		AddStep(FString::Printf(TEXT("%s_S2_CapIndir"), *CTag), 4, [this, CTag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("%s_S2_IndirectOnly"), *CTag));
+		});
+		AddStep(FString::Printf(TEXT("%s_S2_Exit"), *CTag), 4, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 0); });
+	}
+
+	// ---- PART C: Cam4_Gallery 4-MODE BENCHMARK (DirectOnly + ProfileGPU x3 + Final) ----
+	AddStep(TEXT("Cam4_MoveDirect"), 16, [this, C3 = Cams[3]]()
+	{
+		ConfigureCamera(C3.Loc, C3.Rot, C3.FOV);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 4);
+	});
+	AddStep(TEXT("Cam4_CapDirect"), 4, [this]() { RequestBenchScreenshot(TEXT("Cam4_Gallery_DirectOnly")); });
+
+	for (const FSponzaMode& M : Modes)
+	{
+		const FString Tag(M.Tag);
+		AddStep(FString::Printf(TEXT("Cam4_%s_Prep"), *Tag), 22, [ApplyMode, M]() { ApplyMode(M); });
+		for (int32 s = 1; s <= 3; ++s)
+		{
+			AddStep(FString::Printf(TEXT("Cam4_%s_Prof%d"), *Tag, s), 6, [this, Tag, s]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_MARKER: Cam4_%s_S%d ==="), *Tag, s);
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+		AddStep(FString::Printf(TEXT("Cam4_%s_CapFinal"), *Tag), 4, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("Cam4_Gallery_%s_Final"), *Tag));
+		});
+	}
+
+	AddStep(TEXT("Sponza_Finish"), 6, [this]()
+	{
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_SPONZA_COMPLETE (%s) ==="), *FeatureLevelTag);
+		FPlatformMisc::RequestExit(false);
+	});
+}
+
+void ABrickGITestHarness::BuildHwVoxABSequence()
+{
+	BenchSteps.Reset();
+
+	auto AddStep = [this](const FString& Name, int32 WaitFrames, TFunction<void()> Action)
+	{
+		BenchSteps.Add({ Name, WaitFrames, MoveTemp(Action) });
+	};
+
+	bool bIsSponza = false;
+	for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
+	{
+		if (*It && (*It)->Tags.Contains(FName(TEXT("SponzaGeometry"))))
+		{
+			bIsSponza = true;
+			break;
+		}
+	}
+
+	auto ApplyBasePreset = [this, bIsSponza](int32 HwVoxMode)
+	{
+		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+		SetCVarInt(TEXT("r.BrickGI.HDDAOpt"), 1);
+		SetCVarInt(TEXT("r.BrickGI.L1SH"), 0);
+		SetCVarInt(TEXT("r.BrickGI.Octa"), 1);
+		SetCVarInt(TEXT("r.BrickGI.OctaSHConv"), 1);
+		SetCVarInt(TEXT("r.BrickGI.OctaStochastic"), 1);
+		SetCVarInt(TEXT("r.BrickGI.AdaptiveProbes"), 1);
+		SetCVarInt(TEXT("r.BrickGI.HalfRes"), 0);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		SetCVarFloat(TEXT("r.BrickGI.VoxelSizeCm"), bIsSponza ? 25.0f : 50.0f);
+		SetCVarFloat(TEXT("r.BrickGI.SkyIntensity"), bIsSponza ? 2.5f : 0.15f);
+		SetCVarFloat(TEXT("r.BrickGI.IndirectIntensity"), bIsSponza ? 1.6f : 1.0f);
+		SetCVarInt(TEXT("r.BrickGI.HwVoxelize"), HwVoxMode);
+	};
+
+	struct FHwVoxMode
+	{
+		const TCHAR* Tag;
+		int32 HwVox;
+	};
+	const FHwVoxMode Modes[2] = {
+		{ TEXT("H0_ComputeVox"),    0 },
+		{ TEXT("H1_HwRaster3Axis"), 1 },
+	};
+
+	if (bIsSponza)
+	{
+		const FVector  Cam1Loc(-950.0,   0.0, 220.0);
+		const FRotator Cam1Rot( -4.0f,   0.0f, 0.0f);
+		const FVector  Cam2Loc(-320.0, 120.0, 200.0);
+		const FRotator Cam2Rot( -2.0f, -35.0f, 0.0f);
+
+		for (const FHwVoxMode& M : Modes)
+		{
+			const FString Tag(M.Tag);
+
+			// 0. For HW Raster, trigger on-demand FBrickHwVoxelVS/PS compile & wait for ShaderCompileWorker before timing!
+			if (M.HwVox != 0)
+			{
+				AddStep(FString::Printf(TEXT("Sponza_%s_ShaderTrigger"), *Tag), 6, [this, ApplyBasePreset, M, Cam1Loc, Cam1Rot]()
+				{
+					ConfigureCamera(Cam1Loc, Cam1Rot, 78.0f);
+					SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 15);
+					SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 16);
+					ApplyBasePreset(M.HwVox);
+					SetCVarInt(TEXT("r.BrickGI.ForceReset"), 1);
+				});
+				AddStep(FString::Printf(TEXT("Sponza_%s_ShaderSync"), *Tag), 4, []()
+				{
+#if WITH_EDITOR
+					if (GShaderCompilingManager)
+					{
+						GShaderCompilingManager->FinishAllCompilation();
+					}
+#endif
+				});
+			}
+
+			// 1. Active real-time voxelization benchmark (k=15 bricks/frame, exact SIGGRAPH 2024 budget)
+			AddStep(FString::Printf(TEXT("Sponza_%s_ActiveReset"), *Tag), 4, [this, ApplyBasePreset, M, Cam1Loc, Cam1Rot]()
+			{
+				ConfigureCamera(Cam1Loc, Cam1Rot, 78.0f);
+				SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 15);
+				SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 32);
+				ApplyBasePreset(M.HwVox);
+				SetCVarInt(TEXT("r.BrickGI.ForceReset"), 1);
+			});
+			for (int32 s = 1; s <= 3; ++s)
+			{
+				AddStep(FString::Printf(TEXT("Sponza_%s_ActiveProf%d"), *Tag, s), 3, [this, Tag, s]()
+				{
+					UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_MARKER: Sponza_ActiveVox15_%s_S%d ==="), *Tag, s);
+					ExecCmd(TEXT("ProfileGPU"));
+				});
+			}
+
+			// 2. Converge entire Sponza (25cm voxels, ~1000-1120 bricks) + multi-bounce radiosity
+			AddStep(FString::Printf(TEXT("Sponza_%s_Converge"), *Tag), 90, [this]()
+			{
+				SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 64);
+				SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 96);
+			});
+			AddStep(FString::Printf(TEXT("Sponza_%s_SteadyBudget"), *Tag), 12, [this]()
+			{
+				SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 15);
+				SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 32);
+			});
+			AddStep(FString::Printf(TEXT("Sponza_%s_Stats"), *Tag), 4, [this, Tag]()
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_STATS: Sponza_%s ==="), *Tag);
+				ExecCmd(TEXT("BrickGI.DumpStats"));
+			});
+			for (int32 s = 1; s <= 2; ++s)
+			{
+				AddStep(FString::Printf(TEXT("Sponza_%s_SteadyProf%d"), *Tag, s), 5, [this, Tag, s]()
+				{
+					UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_MARKER: Sponza_Steady_%s_S%d ==="), *Tag, s);
+					ExecCmd(TEXT("ProfileGPU"));
+				});
+			}
+
+			// 3. Cam1_Atrium captures (Final, IndirectOnly, Voxel6Face, VoxelNormal)
+			AddStep(FString::Printf(TEXT("Sponza_Cam1_%s_CapFinal"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Sponza_Cam1_%s_Final"), *Tag));
+			});
+			AddStep(FString::Printf(TEXT("Sponza_Cam1_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+			AddStep(FString::Printf(TEXT("Sponza_Cam1_%s_CapIndir"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Sponza_Cam1_%s_IndirectOnly"), *Tag));
+			});
+			AddStep(FString::Printf(TEXT("Sponza_Cam1_%s_Vox"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 2); });
+			AddStep(FString::Printf(TEXT("Sponza_Cam1_%s_CapVox"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Sponza_Cam1_%s_Voxel6Face"), *Tag));
+			});
+			AddStep(FString::Printf(TEXT("Sponza_Cam1_%s_VoxNorm"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 5); });
+			AddStep(FString::Printf(TEXT("Sponza_Cam1_%s_CapVoxNorm"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Sponza_Cam1_%s_VoxelNormal"), *Tag));
+			});
+
+			// 4. Cam2_Curtains captures (Final, IndirectOnly, Voxel6Face — proves per-pixel textured curtains & AlphaTest foliage!)
+			AddStep(FString::Printf(TEXT("Sponza_Cam2_%s_Move"), *Tag), 20, [this, Cam2Loc, Cam2Rot]()
+			{
+				ConfigureCamera(Cam2Loc, Cam2Rot, 74.0f);
+				SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+			});
+			AddStep(FString::Printf(TEXT("Sponza_Cam2_%s_CapFinal"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Sponza_Cam2_%s_Final"), *Tag));
+			});
+			AddStep(FString::Printf(TEXT("Sponza_Cam2_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+			AddStep(FString::Printf(TEXT("Sponza_Cam2_%s_CapIndir"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Sponza_Cam2_%s_IndirectOnly"), *Tag));
+			});
+			AddStep(FString::Printf(TEXT("Sponza_Cam2_%s_Vox"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 2); });
+			AddStep(FString::Printf(TEXT("Sponza_Cam2_%s_CapVox"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Sponza_Cam2_%s_Voxel6Face"), *Tag));
+			});
+			AddStep(FString::Printf(TEXT("Sponza_Cam2_%s_Exit"), *Tag), 2, [this]()
+			{
+				SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+			});
+		}
+
+		AddStep(TEXT("HwVoxAB_Sponza_Finish"), 6, [this]()
+		{
+			UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_HWVOX_AB_COMPLETE (Sponza, %s) ==="), *FeatureLevelTag);
+			FPlatformMisc::RequestExit(false);
+		});
+	}
+	else
+	{
+		// L_BrickGI_Test: Zone 1 Cornell + Zone 2 0.5m ThinWall Anti-Leak + Zone 3 Dynamic Moving Re-Voxelization
+		for (const FHwVoxMode& M : Modes)
+		{
+			const FString Tag(M.Tag);
+
+			if (M.HwVox != 0)
+			{
+				AddStep(FString::Printf(TEXT("Test_%s_ShaderTrigger"), *Tag), 6, [this, ApplyBasePreset, M]()
+				{
+					ConfigureCamera(FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), 82.0f);
+					SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 15);
+					SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 16);
+					ApplyBasePreset(M.HwVox);
+					SetCVarInt(TEXT("r.BrickGI.ForceReset"), 1);
+				});
+				AddStep(FString::Printf(TEXT("Test_%s_ShaderSync"), *Tag), 4, []()
+				{
+#if WITH_EDITOR
+					if (GShaderCompilingManager)
+					{
+						GShaderCompilingManager->FinishAllCompilation();
+					}
+#endif
+				});
+			}
+
+			AddStep(FString::Printf(TEXT("Test_Z1_%s_Prep"), *Tag), 60, [this, ApplyBasePreset, M]()
+			{
+				ConfigureCamera(FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), 82.0f);
+				SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 32);
+				SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 64);
+				ApplyBasePreset(M.HwVox);
+				SetCVarInt(TEXT("r.BrickGI.ForceReset"), 1);
+			});
+			AddStep(FString::Printf(TEXT("Test_Z1_%s_Steady"), *Tag), 12, [this, Tag]()
+			{
+				SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 15);
+				SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), 32);
+				UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_STATS: Test_%s ==="), *Tag);
+				ExecCmd(TEXT("BrickGI.DumpStats"));
+			});
+			AddStep(FString::Printf(TEXT("Test_Z1_%s_CapFinal"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Test_Z1_%s_Final"), *Tag));
+			});
+			AddStep(FString::Printf(TEXT("Test_Z1_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+			AddStep(FString::Printf(TEXT("Test_Z1_%s_CapIndir"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Test_Z1_%s_IndirectOnly"), *Tag));
+			});
+			AddStep(FString::Printf(TEXT("Test_Z1_%s_Vox"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 2); });
+			AddStep(FString::Printf(TEXT("Test_Z1_%s_CapVox"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Test_Z1_%s_Voxel6Face"), *Tag));
+			});
+
+			// Zone 2: 0.5m ThinWall Anti-Leak
+			AddStep(FString::Printf(TEXT("Test_Z2_%s_Move"), *Tag), 22, [this]()
+			{
+				ConfigureCamera(FVector(180, 1400, 180), FRotator(-6.0f, 180.0f, 0.0f), 82.0f);
+				SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+			});
+			AddStep(FString::Printf(TEXT("Test_Z2_%s_CapAntiLeak"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Test_Z2_%s_AntiLeak"), *Tag));
+			});
+			AddStep(FString::Printf(TEXT("Test_Z2_%s_Indir"), *Tag), 6, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
+			AddStep(FString::Printf(TEXT("Test_Z2_%s_CapIndir"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Test_Z2_%s_IndirectOnly"), *Tag));
+			});
+
+			// Zone 3: Dynamic Moving Objects live re-voxelization ProfileGPU x3
+			AddStep(FString::Printf(TEXT("Test_Z3_%s_MoveAnim"), *Tag), 12, [this]()
+			{
+				ConfigureCamera(FVector(1100, 0, 185), FRotator(-7.0f, 0.0f, 0.0f), 82.0f);
+				SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+				DynamicAnimTime = 0.0f;
+				bAnimateDynamic = true;
+			});
+			for (int32 s = 1; s <= 3; ++s)
+			{
+				AddStep(FString::Printf(TEXT("Test_Z3_%s_DynProf%d"), *Tag, s), 4, [this, Tag, s]()
+				{
+					UE_LOG(LogBrickGIBench, Display, TEXT("=== BRIXEL_MARKER: Test_Z3_DynVox_%s_S%d ==="), *Tag, s);
+					ExecCmd(TEXT("ProfileGPU"));
+				});
+			}
+			AddStep(FString::Printf(TEXT("Test_Z3_%s_CapDyn"), *Tag), 4, [this, Tag]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Test_Z3_%s_Dynamic"), *Tag));
+				bAnimateDynamic = false;
+			});
+		}
+
+		AddStep(TEXT("HwVoxAB_Test_Finish"), 6, [this]()
+		{
+			UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_HWVOX_AB_COMPLETE (Test, %s) ==="), *FeatureLevelTag);
+			FPlatformMisc::RequestExit(false);
+		});
+	}
 }
 
 void ABrickGITestHarness::Tick(float DeltaSeconds)

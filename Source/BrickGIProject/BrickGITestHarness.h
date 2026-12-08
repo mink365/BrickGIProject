@@ -33,6 +33,7 @@ private:
 
 	void ConfigureCamera(const FVector& Location, const FRotator& Rotation, float FOV = 80.0f);
 	void SetCVarInt(const TCHAR* Name, int32 Value);
+	void SetCVarFloat(const TCHAR* Name, float Value);
 	void ExecCmd(const FString& Cmd);
 	void RequestBenchScreenshot(const FString& Name);
 
@@ -47,6 +48,8 @@ private:
 	void BuildBrixelizerABSequence(bool bOctaSuite = false);
 	void BuildOctaOptABSequence();
 	void BuildAdaptiveABSequence();
+	void BuildSponzaBenchSequence();
+	void BuildHwVoxABSequence();
 	void SpawnCurvedNormalDetailProps();
 	void SpawnSubProbeReliefProps();
 
