@@ -205,3 +205,36 @@
 | Opt2 最终合成 (`03_Z1_Cornell_BrickGI_RadOn`, 32-Ray) | Opt2 纯间接光 (`04_Z1_Cornell_IndirectOnly`, 32-Ray) |
 | :---: | :---: |
 | ![iPhone Opt2 Cornell RadOn](./assets/iphone17pm_03_cornell_radon_opt2_32ray.png) | ![iPhone Opt2 Cornell IndirectOnly](./assets/iphone17pm_04_cornell_indirect_opt2_32ray.png) |
+
+---
+
+### 8.5 轻量化 UE 5.8.4 引擎端 TBDR Tile Memory 合成改动与真机实测
+
+为验证“将 `BrickGICompositePS` 并入 Mobile Deferred `LightingAndFog` 同一个 `MTLRenderCommandEncoder` 以消除全屏 `SceneColor`（`RGBA16F`）独立 Load/Store”在真机上的实际收益，我们在 UE 5.8.4 引擎侧落地了极简可插拔挂钩（完整补丁见 [`engine_tbdr_hook.patch`](./engine_tbdr_hook.patch)），并在插件侧通过 `__has_include("MobileTileCompositeHook.h")` 保持对原版未修改引擎的向后兼容：
+
+- **引擎端改动（仅 1 个新头文件 + 6 行引擎挂钩）**：
+  - 新增 `Engine/Source/Runtime/Renderer/Private/MobileTileCompositeHook.h`（声明 `RENDERER_API` 静态委托 `FMobileTileCompositeHooks::PreLightingComputeDelegate` 与 `InLightingCompositeDelegate`）。
+  - 修改 `Engine/Source/Runtime/Renderer/Private/MobileShadingRenderer.cpp`：在 `RenderDeferredMultiPass` 的 `LightingAndFog` Scope 之前触发 `PreLightingComputeDelegate`（执行 BrickGI 体素/光照与 ScreenProbe Compute 管线），在 `Lighting` / `PointLightShadowPass` 之后、`Fog` 之前传入共享 `PassParameters->RenderTargets` 触发 `InLightingCompositeDelegate`，使 `BrickGIComposite` 与 `Lighting`、`Fog` 合并进单一 RDG / Metal `RenderEncoder`。
+- **插件端改动**：
+  - 新增 `r.BrickGI.TileComposite`（默认值 `0`，通过命令行 `-dpcvars=r.BrickGI.TileComposite=1` 启用实验性片上合并；`DebugView != 0`、`SinglePass`、Forward 与桌面端自动回退原有独立 Composite 路径）。
+
+#### 同二进制同频 `Metal System Trace` 实测对比（`iPhone 17 Pro Max, 1434×660, HalfRes=1, HwVox=1, Opt2+FP16`）
+
+同一 `arm64` 真机包连续录制对照组（`TileComposite=0`）与实验组（`TileComposite=1`），`BasePass_Frag P50` 几乎完全一致（`0.340 ms` vs `0.337 ms`），确认锁频在同一 GPU 档位：
+
+| 测试模式 | 稳态帧数 N | `BasePass` P50 | `BrickGI` Compute `FG-only` P50 | 独立 `Composite` Frag Mean (P50) | `LightingAndFog` Frag Mean (P50) | `LightingFog + 独立 Composite` 合计 | `Total_GPU_Union` Mean (P50) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`TileComposite=0`（独立 Pass 对照）** | 219 | `0.340 ms` | `1.072 ms` | `0.465 ms` (`0.441`) | `0.872 ms` (`0.861`) | `1.337 ms` (`1.302`) | `7.251 ms` (`6.870`) |
+| **`TileComposite=1`（片上合入 `LightingAndFog`）** | 203 | `0.337 ms` | `1.072 ms` | **`0.000 ms` (`0.000`)** | `1.263 ms` (`1.226`) | **`1.263 ms` (`1.226`)** | **`7.011 ms` (`6.765`)** |
+| **实测净变化 (`Tile1 - Tile0`)** | — | `-0.9%` | `0.000 ms` | **Encoder 归零** | `+0.391 ms` (`+0.365`) | **`-0.074 ms` (`-0.076 ms`)** | `-0.240 ms` (`-0.105 ms`) |
+
+#### 关键硬件结论与诚实边界
+
+1. **RDG 与 Metal RenderEncoder 合并真实生效，但实测收益为 ~`0.075 ms`（Composite 耗时降约 `16%–17%`），而非此前按离线 DRAM 模型估算的 `0.35 ms`**：
+   - Xcode Trace 确认原独立 `Composite` Fragment 编码器彻底消失（`0.000 ms`），全部并入单个 `Command Buffer 7:RenderEncoder: LightingAndFog`。
+   - **收益低于预期的两大硬件根因**：
+     1. **Apple A19 Pro 大容量片上 SLC 缓冲**：在 `1434×660` 分辨率下，`RGBA16F SceneColor` 总容量仅 **`7.57 MB`**（Load+Store 共 `15.14 MB`）；`LightingAndFog` 写完立即被下一 Pass 读取时几乎全部命中 A19 Pro 片上共享缓存（SLC），未产生完整的片外 LPDDR 往返惩罚，实测省下的 `SceneColor Load+Store` 开销仅为 **`~75 µs`**（该合并在 L2 较小的中低端手机 GPU 或原生 2K/4K `>24 MB` 溢出 SLC 场景下收益才会显著放大）。
+     2. **`BrickGICompositePS` 自身访存与算力开销占主体（`0.365–0.391 ms`）**：即便去掉了 `SceneColor` 读写，全屏 `946K` 像素依然需在 Fragment 内执行 **6 次独立纹理 `.Load()`**（`SceneDepth` + `GBufferC` + **4×** `PrevIndirectHistory`）与 **6 次 `rcp()`** + 硬件 Additive Blend（且未启用 Stencil 剔除天空像素），这与 `BasePass_Frag`（`0.337 ms`）或 4 倍单采样全屏 Pass（`4 × 0.094 ms = 0.376 ms`）的硬件吞吐完全吻合。
+2. **真机画质与异常记录**：
+   - **标准亮度场景与时域稳定性完全一致**：`TileComposite=1` 相对 `TileComposite=0` 在 `Z1 Cornell RadOn` MAE = **`0.222 / 255`**、`IndirectOnly` MAE = **`0.839 / 255`**、`Z3 Dynamic Before/After` MAE = **`0.740 / 0.339 / 255`**、`Z4 Corridor` MAE = **`0.920 / 255`**、相机运动 `14a/b/c` MAE = **`0.628–0.650 / 255`**，7 帧纯间接光时域抖动 **`0.370 / 255`**。
+   - **已检出待排查项（`Z2_ThinWall` 暗室灰蓝亮度抬升）**：在 `Z2_ThinWall` 封闭暗室内，`TileComposite=1` 出现全屏偏灰蓝抬升（`08_Z2` `MAE = 8.876 / 255`，均亮 `(5.5, 8.1, 11.6) → (15.5, 17.1, 19.2)`；`09_Z2` `MAE = 24.161 / 255`，均亮 `(12.9, 18.4, 26.1) → (39.9, 43.0, 47.0)`，且并非薄墙外侧橙色穿透）。因存在该暗室差异，目前默认保持 **`r.BrickGI.TileComposite = 0`**（稳定默认路径），以 `-dpcvars=r.BrickGI.TileComposite=1` 作为实验性引擎合并开关开放实测与后续排查。

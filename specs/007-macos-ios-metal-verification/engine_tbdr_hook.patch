@@ -1,0 +1,68 @@
+diff --git a/Engine/Source/Runtime/Renderer/Private/MobileShadingRenderer.cpp b/Engine/Source/Runtime/Renderer/Private/MobileShadingRenderer.cpp
+index 1faca57de91e..77434b13d89a 100644
+--- a/Engine/Source/Runtime/Renderer/Private/MobileShadingRenderer.cpp
++++ b/Engine/Source/Runtime/Renderer/Private/MobileShadingRenderer.cpp
+@@ -68,6 +68,7 @@
+ #include "MobileDistortionPass.h"
+ #include "MobileSeparateTranslucencyPass.h"
+ #include "MobileSSR.h"
++#include "MobileTileCompositeHook.h"
+ #include "MultiGPU.h"
+ #include "OIT/OIT.h"
+ #include "PipelineStateCache.h"
+@@ -145,6 +146,9 @@ CSV_DECLARE_CATEGORY_EXTERN(LightCount);
+ 
+ uint32 GetShadowQuality();
+ 
++FMobilePreDeferredLightingComputeDelegate FMobileTileCompositeHooks::PreLightingComputeDelegate;
++FMobileDeferredLightingCompositeDelegate FMobileTileCompositeHooks::InLightingCompositeDelegate;
++
+ static TAutoConsoleVariable<int32> CVarMobileForceDepthResolve(
+ 	TEXT("r.Mobile.ForceDepthResolve"),
+ 	0,
+@@ -3047,6 +3051,8 @@ void FMobileSceneRenderer::RenderDeferredMultiPass(FRDGBuilder& GraphBuilder, FS
+ 		GatherShadowPointLights(View, SortedLightSet, ShadowPointLightIndexes);
+ 		const bool bSeparateShadowPointLights = (ShadowPointLightIndexes.Num() > 0);
+ 
++		FMobileTileCompositeHooks::PreLightingComputeDelegate.ExecuteIfBound(GraphBuilder, View, SceneTextures);
++
+ 		{
+ 			RDG_EVENT_SCOPE(GraphBuilder, "LightingAndFog", ViewIndex);
+ 
+@@ -3088,6 +3094,8 @@ void FMobileSceneRenderer::RenderDeferredMultiPass(FRDGBuilder& GraphBuilder, FS
+ 				}
+ 			}
+ 
++			FMobileTileCompositeHooks::InLightingCompositeDelegate.ExecuteIfBound(GraphBuilder, View, SceneTextures, PassParameters->RenderTargets);
++
+ 			GraphBuilder.AddPass(
+ 				RDG_EVENT_NAME("Fog"),
+ 				PassParameters,
+diff --git a/Engine/Source/Runtime/Renderer/Private/MobileTileCompositeHook.h b/Engine/Source/Runtime/Renderer/Private/MobileTileCompositeHook.h
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/Engine/Source/Runtime/Renderer/Private/MobileTileCompositeHook.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include "CoreMinimal.h"
++
++class FRDGBuilder;
++class FViewInfo;
++struct FSceneTextures;
++struct FRenderTargetBindingSlots;
++
++DECLARE_DELEGATE_ThreeParams(FMobilePreDeferredLightingComputeDelegate, FRDGBuilder&, const FViewInfo&, const FSceneTextures&);
++DECLARE_DELEGATE_FourParams(FMobileDeferredLightingCompositeDelegate, FRDGBuilder&, const FViewInfo&, const FSceneTextures&, const FRenderTargetBindingSlots&);
++
++/**
++ * Lightweight hook allowing Mobile GI plugins to run screen-probe compute passes
++ * right after BasePass/AO/Shadows and merge their final-gather composite directly
++ * into the Mobile Deferred LightingAndFog TBDR tile render pass (0 extra SceneColor DRAM Load/Store).
++ */
++struct RENDERER_API FMobileTileCompositeHooks
++{
++	static FMobilePreDeferredLightingComputeDelegate PreLightingComputeDelegate;
++	static FMobileDeferredLightingCompositeDelegate InLightingCompositeDelegate;
++};
