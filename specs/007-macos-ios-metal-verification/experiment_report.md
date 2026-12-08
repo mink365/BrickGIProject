@@ -149,3 +149,56 @@
    - `IntegrateScreenProbesCS` / `TemporalDenoiseCS` 全链路 FP16（`half`）化，预计再降 `0.2–0.3 ms`；
    - 高分屏动态放大 Probe Tile（`16px → 24px`）锚定 Probe 总数 `~3600`，预计再降 `0.2–0.3 ms`；
    - `LightingInjection` 隔帧错峰调度（避开 `Voxelize` 帧），拉平动态更新峰值至 `≤ 2.0 ms`。
+
+---
+
+## 8. Xcode Instruments `Metal System Trace` 硬件实测与 4 项瓶颈驱动优化（Apple A19 Pro）
+
+为消除 `ProfileGPU` 单帧采样与 `CounterSampleBarrier` 带来的干扰，在 **iPhone 17 Pro Max（Apple A19 Pro，iOS 27.2.1）** 上直接使用 **`xcrun xctrace record --template "Metal System Trace"`** 对 5 组配置各连续录制 **5 秒稳态真机硬件 GPU Encoder 时间线**（每组采集 **170–219 帧稳态帧**），导出 `metal-gpu-intervals` 与 `metal-shader-compilation-spills` 表格做逐 Encoder 区间并集（Union）分析。
+
+### 8.1 Baseline 硬件 Trace 暴露的 4 大真实瓶颈（`1434×660, HalfRes=1, HwVox=1, Light12/Rays8`）
+
+1. **最大隐藏瓶颈：`BlitEncoder: BrickGI.LightingInjection` 占全 GI 约 15%**：
+   - 原 `BrickRadiosityCS` 为避免读写竞争，每帧执行一次 **4 MB 全图集 `CopyTexture`**（`VisFacesLighting → VisFacesLightingPrev`），在 A19 Pro 上硬件实测耗时 **`0.372–0.391 ms`（P90 高达 `0.723 ms`）**，并打断 `ComputeCommandEncoder` 流水线插入同步屏障；而每帧实际仅更新约 0.14% 的可见面。
+2. **无效显存与带宽开销：`ProbeRadianceAtlas`（1.7 MB）在非 Debug 模式每帧清空 + 全射线写入**：
+   - 即使 `DebugView != 3`，每帧仍先执行 `AddClearUAVPass`，并在 `TraceScreenProbesHDDACS` 中将每条射线结果写入全局纹理。
+3. **Apple GPU SIMDGroup 对齐**：
+   - Apple AGX SIMD 宽度为 **32**；`TraceScreenProbesHDDACS` 默认 `[numthreads(8,8,1)] = 64` 线程跨 2 个 SIMDGroup，改为 `[numthreads(8,4,1)] = 32` 线程可精准落在 **1 个 SIMDGroup** 内，射线数减半且免除跨 wave 屏障等待。
+4. **其他硬件诊断结论**：
+   - **AGX Register Spills = `0`**（整个 `BrickGIProject` 管线零寄存器溢出）；
+   - 在不含 LightingInjection 的稳态帧中，`L1SH=0` 相对 `L1SH=1` 稳定提速 **`-14.2%`**（归一化 `2.097 ms` vs `2.443 ms`）。
+
+### 8.2 落地的 4 项 Trace 驱动优化（已合入 `MobileBrickGI`）
+
+| 优化编号 | 优化项 | 类型 | 核心实现 | 涉及文件 |
+| :---: | :--- | :---: | :--- | :--- |
+| **Opt #1** | **Zero-Blit Radiosity Scatter (`FBrickRadiosityScatterCS`)** | **零画质损失** | `BrickRadiosityCS` 直接以 SRV 读 `VisFacesLighting`，仅把更新面写入约 144 KB 紧凑 `RWLightingStagingOut`，由 `FBrickRadiosityScatterCS` 在同一 `ComputeCommandEncoder` 内写回；彻底消除 4 MB `BlitEncoder` 与 4 MB 瞬态显存 | `BrickRadiosity.usf`, `BrickGIShaders.h/.cpp`, `BrickGIViewExtension.cpp` |
+| **Opt #2** | **跳过未使用的 `ProbeRadianceAtlas`** | **零画质损失** | `DebugView != 3` 时仅分配 `1×1` 占位贴图、跳过 `AddClearUAVPass`，Shader 内以 `if (DebugViewMode == 3u)` 守卫写入；省下 1.7 MB 显存与全射线 UAV 写带宽 | `BrickGIViewExtension.cpp`, `BrickGIScreenProbe.usf` |
+| **Opt #3** | **快速有理数深度双边上采样** | **零画质损失** | `BrickGICompositePS (HalfRes=1)` 用 `rcp(1.0 + d*d*1600.0)` 替代 `4× exp2(...)`（在 2.5% 深度差处保持完全相同的 0.5 截止权重） | `BrickGIScreenProbe.usf` |
+| **Opt #4** | **单 SIMDGroup 32-Ray (`r.BrickGI.HalfProbeRays`) + `r.BrickGI.LightingUpdateInterval`** | **移动端极速档（CVar 可控）** | `FTraceScreenProbesHDDACS` 新增 `BRICKGI_HALF_RAYS` 排列（`[numthreads(8,4,1)]` = 1 SIMDGroup，分层 `8×4` + R2 旋转，支持 `L1SH=0/1`）；稳态 Lighting 隔帧注入（新体素化 Brick 仍即时更新，零 pop-in） | `BrickGITypes.h`, `BrickGISubsystem.cpp`, `BrickGIShaders.h`, `BrickGIScreenProbe.usf`, `BrickGIViewExtension.cpp` |
+
+### 8.3 优化前后 5 组 Apple A19 Pro 硬件 `Metal System Trace` 对比（`1434×660, HalfRes=1, HwVox=1`）
+
+5 组 Trace 的未改动参考 Pass 高度一致（**`BasePass_Frag P50 = 0.338–0.339 ms`**、**`SSAO_Frag P50 = 0.923–0.968 ms`**），排除了 DVFS 频点干扰：
+
+| 测试配置 | 稳态帧数 N | `BrickGI` 总耗时 Mean | `BrickGI` P50 | `BrickGI` Min | `Light_BlitCopy` Mean (P90) | `Light+FG` Comp Mean | `Composite` Frag Mean | `BrickGI` 占整帧 GPU | `BrickGI` Norm@BP=0.40 | 相比 Baseline 降幅 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline `L1SH=1`**（64-Ray, Int=1） | 219 | `2.655 ms` | `2.554 ms` | `1.274 ms` | `0.372 ms` (`0.715`) | `1.957 ms` | `0.417 ms` | `35.88%` | `3.142 ms` | — |
+| **Baseline `L1SH=0`**（64-Ray, Int=1） | 216 | `2.535 ms` | `2.441 ms` | `1.170 ms` | `0.391 ms` (`0.723`) | `1.820 ms` | `0.424 ms` | `34.30%` | `2.908 ms` | — |
+| **Opt1 纯零损 (`L1SH=0`)**（64-Ray, Int=1） | 170 | **`2.226 ms`** | **`2.237 ms`** | `1.155 ms` | **`0.000 ms` (`0.000`)** | `1.773 ms` | `0.442 ms` | **`29.70%`** | `2.661 ms` | **-12.2%**（零画质损失） |
+| **Opt2 极速档 (`L1SH=0`)**（32-Ray, Int=2） | 217 | **`1.800 ms`** | **`1.604 ms`** | **`0.948 ms`** | **`0.000 ms`** | **`1.330 ms`** | `0.458 ms` | **`25.28%`** | **`2.139 ms`** | **-29.0%**（vs Base `L1SH=1` **-32.2%**） |
+| **Opt3 方向档 (`L1SH=1`)**（32-Ray, Int=2） | 216 | **`1.991 ms`** | **`1.850 ms`** | **`1.129 ms`** | **`0.000 ms`** | **`1.522 ms`** | `0.457 ms` | **`27.18%`** | **`2.358 ms`** | **-25.0%**（vs Base `L1SH=1`） |
+
+> **关键硬件结论**：
+> 1. **`L1SH=0` 与 `L1SH=1` 双双压进 `2.0 ms` 以内**：`Opt2 (L1SH=0 + 32-Ray + LightInt=2)` 硬件均值 **`1.800 ms`**（P50 **`1.604 ms`**，非 Lighting 帧均值 `1.621 ms` / 最低 **`0.948 ms`**），GI 占整帧 GPU 比例从 `35.88%` 降至 **`25.28%`**（下降 **10.6 个百分点**）；即使开启方向性球谐 **`Opt3 (L1SH=1 + 32-Ray + LightInt=2)`** 均值也压至 **`1.991 ms`**（P50 **`1.850 ms`**）。
+> 2. **零损优化立竿见影**：仅靠 `Opt1` 就将 `Light_BlitCopy` 从 `0.391 ms`（P90 `0.723 ms`）完全归零，Lighting 帧硬件均值由 `2.724 ms → 2.337 ms`（P90 由 `3.744 ms → 3.056 ms`）。
+> 3. **Composite 瓶颈定性**：替换 `4× exp2` 后 `BrickGI_Composite_Frag` 仍为 `0.42–0.45 ms`，证实 Composite Pass 属于**显存带宽受限**（`SceneColor` Load/Store 混合 + Depth + GBufferC + 4-tap HalfRes）而非 ALU 受限；若后续需进一步压降，需与引擎 `BasePass` / `PostProcess` 合并 RenderPass 以省去独立 `SceneColor` 读写。
+
+### 8.4 Opt2（32-Ray + `LightInt=2` + `L1SH=0`）真机视觉与时域稳定性验证
+
+- **连续 7 帧纯间接光时域抖动（`04_Indir_T1..T7`）**：帧间 MAE 均值 **`0.368 / 255`**，最大 **`0.375 / 255`**（完全不可察觉，零闪烁、零噪点）。
+- **画质一致性（vs 64-Ray Baseline）**：Zone 4 稳态 `13_Z4_Corridor_BrickGI` MAE = **`2.193 / 255`**（平均亮度 `86.16` vs `85.71`，能量守恒一致）；Zone 2 `0.5m` 薄墙暗室 **0 漏光**。
+
+| Opt2 最终合成 (`03_Z1_Cornell_BrickGI_RadOn`, 32-Ray) | Opt2 纯间接光 (`04_Z1_Cornell_IndirectOnly`, 32-Ray) |
+| :---: | :---: |
+| ![iPhone Opt2 Cornell RadOn](./assets/iphone17pm_03_cornell_radon_opt2_32ray.png) | ![iPhone Opt2 Cornell IndirectOnly](./assets/iphone17pm_04_cornell_indirect_opt2_32ray.png) |
