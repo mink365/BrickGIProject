@@ -42,3 +42,4 @@ git submodule update --init --recursive
 | **004** | World-Space Pre-Convolved Octahedral Probes + SH3 / Stochastic Opts | `v0.4.2-octa-lumen-opts` | [specs/004-octa-directional-probes](./specs/004-octa-directional-probes/spec.md) |
 | **005** | Mobile-Friendly Lumen Adaptive Screen Probes (`r.BrickGI.AdaptiveProbes`) | `v0.5.0-adaptive-probes` | [specs/005-lumen-adaptive-probes](./specs/005-lumen-adaptive-probes/spec.md) |
 | **006** | Zero-Engine-Mod 3-Axis HW Raster Voxelizer (`r.BrickGI.HwVoxelize`) + Crytek Sponza | `v0.6.0-hw-voxelizer` | [specs/006-hw-3axis-voxelization](./specs/006-hw-3axis-voxelization/spec.md) |
+| **007** | macOS (M3 Max) & iOS (iPhone 17 Pro Max) Metal Port, Fixes & `≤ 2 ms` Optimization | `v0.7.0-ios-metal` | [specs/007-macos-ios-metal-verification](./specs/007-macos-ios-metal-verification/experiment_report.md) |

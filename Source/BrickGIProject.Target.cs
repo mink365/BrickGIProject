@@ -8,5 +8,12 @@ public class BrickGIProjectTarget : TargetRules
 		DefaultBuildSettings = BuildSettingsVersion.Latest;
 		IncludeOrderVersion = EngineIncludeOrderVersion.Latest;
 		ExtraModuleNames.Add("BrickGIProject");
+
+		if (Target.Platform == UnrealTargetPlatform.IOS)
+		{
+			DisablePlugins.Add("OnlineSubsystemIOS");
+			DisablePlugins.Add("RuntimeTelemetry");
+			DisablePlugins.Add("DefaultInstallBundleManager");
+		}
 	}
 }

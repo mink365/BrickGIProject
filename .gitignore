@@ -19,6 +19,8 @@ Content/Collections/
 *.sln
 *.vcxproj
 *.vcxproj.*
+*.xcworkspace/
+*.xcodeproj/
 *.suo
 *.opensdf
 *.sdf
