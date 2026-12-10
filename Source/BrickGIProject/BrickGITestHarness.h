@@ -42,7 +42,23 @@ private:
 		FString Name;
 		int32 WaitFrames = 14;
 		TFunction<void()> Action;
+		float WaitSeconds = 0.0f; // >0: wall-clock hold (overrides WaitFrames) for fixed-length Metal Trace segments
 	};
+
+	struct FSkyPose
+	{
+		FString Tag;
+		float TargetFraction = 0.0f;
+		float MeasuredFraction = 0.0f;
+		FVector Location = FVector::ZeroVector;
+		FRotator Rotation = FRotator::ZeroRotator;
+	};
+	float EstimateSkyFraction(const FVector& Location, const FRotator& Rotation, float FOV, int32 GridX, int32 GridY) const;
+	void SolveSkyPoses();
+	void BuildSkyCullABSequence();
+	void BuildAdaptiveDynSequence();
+	void SetZone1SpotsVisible(bool bVisible);
+	void SetSunVisible(bool bVisible);
 	void BuildBenchmarkSequence();
 	void BuildVoxelRTABSequence();
 	void BuildBrixelizerABSequence(bool bOctaSuite = false);
@@ -80,6 +96,8 @@ private:
 	TArray<FBenchStep> BenchSteps;
 	int32 CurrentStepIndex = -1;
 	int32 StepFrameCounter = 0;
+	float StepElapsedSeconds = 0.0f;
+	TArray<FSkyPose> SkyPoses;
 	bool bBenchEnabled = false;
 	bool bAnimateDynamic = false;
 	bool bAnimateCamMotion = false;

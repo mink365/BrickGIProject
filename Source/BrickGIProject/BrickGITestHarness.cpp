@@ -6,7 +6,10 @@
 #include "Components/SkyLightComponent.h"
 #include "Components/SpotLightComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "CollisionQueryParams.h"
 #include "Engine/DirectionalLight.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/PointLight.h"
 #include "Engine/SkyLight.h"
 #include "Engine/SpotLight.h"
@@ -102,10 +105,22 @@ void ABrickGITestHarness::BeginPlay()
 	const bool bAdaptiveABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIAdaptiveABTest"));
 	const bool bSponzaTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGISponzaTest"));
 	const bool bHwVoxABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIHwVoxABTest"));
-	bBenchEnabled = bABTest || bBrixelABTest || bOctaABTest || bOctaOptABTest || bAdaptiveABTest || bSponzaTest || bHwVoxABTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
+	const bool bSkyCullTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGISkyCullTest"));
+	const bool bAdaptiveDynTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIAdaptiveDynTest"));
+	bBenchEnabled = bABTest || bBrixelABTest || bOctaABTest || bOctaOptABTest || bAdaptiveABTest || bSponzaTest || bHwVoxABTest || bSkyCullTest || bAdaptiveDynTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
 	if (bBenchEnabled)
 	{
-		if (bHwVoxABTest)
+		if (bAdaptiveDynTest)
+		{
+			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_AdaptiveDyn"), FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
+		else if (bSkyCullTest)
+		{
+			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_SkyCullAB"), FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
+		else if (bHwVoxABTest)
 		{
 			bool bIsSponzaMap = false;
 			for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
@@ -168,9 +183,17 @@ void ABrickGITestHarness::BeginPlay()
 		}
 
 		UE_LOG(LogBrickGIBench, Display, TEXT("BrickGI Automated %s ENABLED (%s). Output: %s"),
-			bHwVoxABTest ? TEXT("Spec 006 3-Axis HW Voxelizer A/B Test") : (bSponzaTest ? TEXT("Crytek Sponza GI Test") : (bAdaptiveABTest ? TEXT("Spec 005 Adaptive Probes A/B Test") : (bOctaOptABTest ? TEXT("Octa Lumen-Opt (SH3+Stochastic) A/B Test") : (bOctaABTest ? TEXT("Octa Direction-Level Probe A/B Test") : (bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark"))))))),
+			bSkyCullTest ? TEXT("Composite Sky-Cull A/B Test") : bAdaptiveDynTest ? TEXT("Adaptive Lighting Dynamic Convergence Test") : bHwVoxABTest ? TEXT("Spec 006 3-Axis HW Voxelizer A/B Test") : (bSponzaTest ? TEXT("Crytek Sponza GI Test") : (bAdaptiveABTest ? TEXT("Spec 005 Adaptive Probes A/B Test") : (bOctaOptABTest ? TEXT("Octa Lumen-Opt (SH3+Stochastic) A/B Test") : (bOctaABTest ? TEXT("Octa Direction-Level Probe A/B Test") : (bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark"))))))),
 			*FeatureLevelTag, *BenchOutputDir);
-		if (bHwVoxABTest)
+		if (bAdaptiveDynTest)
+		{
+			BuildAdaptiveDynSequence();
+		}
+		else if (bSkyCullTest)
+		{
+			BuildSkyCullABSequence();
+		}
+		else if (bHwVoxABTest)
 		{
 			BuildHwVoxABSequence();
 		}
@@ -459,6 +482,12 @@ void ABrickGITestHarness::ExecCmd(const FString& Cmd)
 
 void ABrickGITestHarness::RequestBenchScreenshot(const FString& Name)
 {
+	// FScreenshotRequest readback can stall indefinitely while a Metal System Trace is attached (the trace keeps the
+	// drawable alive), which leaves xctrace unable to finalize. -BrickGINoScreenshot skips captures for trace-only runs.
+	if (FParse::Param(FCommandLine::Get(), TEXT("BrickGINoScreenshot")))
+	{
+		return;
+	}
 	const FString FullPath = FPaths::Combine(BenchOutputDir, Name + TEXT(".png"));
 	FScreenshotRequest::RequestScreenshot(FullPath, false, false);
 	UE_LOG(LogBrickGIBench, Display, TEXT("Requested screenshot: %s"), *FullPath);
@@ -1846,6 +1875,367 @@ void ABrickGITestHarness::BuildHwVoxABSequence()
 	}
 }
 
+float ABrickGITestHarness::EstimateSkyFraction(const FVector& Location, const FRotator& Rotation, float FOV, int32 GridX, int32 GridY) const
+{
+	UWorld* World = GetWorld();
+	if (!World || GridX <= 0 || GridY <= 0)
+	{
+		return 0.0f;
+	}
+
+	// Pixel-center ray grid matching the camera frustum (UE default AspectRatio_MaintainXFOV: FOV is horizontal).
+	FVector2D ViewportSize(1434.0, 660.0);
+	if (GEngine && GEngine->GameViewport)
+	{
+		FVector2D Size;
+		GEngine->GameViewport->GetViewportSize(Size);
+		if (Size.X > 1.0 && Size.Y > 1.0)
+		{
+			ViewportSize = Size;
+		}
+	}
+	const double TanH = FMath::Tan(FMath::DegreesToRadians(double(FOV) * 0.5));
+	const double TanV = TanH * (ViewportSize.Y / ViewportSize.X);
+	const FRotationMatrix RotM(Rotation);
+	const FVector Fwd = RotM.GetScaledAxis(EAxis::X);
+	const FVector Right = RotM.GetScaledAxis(EAxis::Y);
+	const FVector Up = RotM.GetScaledAxis(EAxis::Z);
+
+	// Sky == ray escapes the scene (no SkySphere/SkyAtmosphere in L_BrickGI_Test -> cleared DeviceZ == 0).
+	constexpr double MaxDistCm = 1.0e6;
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(BrickGISkyFraction), false);
+	int32 SkyCount = 0;
+	for (int32 Y = 0; Y < GridY; ++Y)
+	{
+		const double NdcY = 1.0 - 2.0 * ((double(Y) + 0.5) / double(GridY));
+		for (int32 X = 0; X < GridX; ++X)
+		{
+			const double NdcX = 2.0 * ((double(X) + 0.5) / double(GridX)) - 1.0;
+			const FVector Dir = (Fwd + Right * (NdcX * TanH) + Up * (NdcY * TanV)).GetSafeNormal();
+			if (!World->LineTraceTestByChannel(Location, Location + Dir * MaxDistCm, ECC_Visibility, Params))
+			{
+				++SkyCount;
+			}
+		}
+	}
+	return float(SkyCount) / float(GridX * GridY);
+}
+
+void ABrickGITestHarness::SolveSkyPoses()
+{
+	// Open-ground vantage point on the -X side of the 4-zone layout: Zone 1/2/4 buildings and the ground plane fill
+	// the lower view, open void (sky) fills the upper view. Pitch is solved per target via monotonic bisection.
+	const FVector Loc(-900.0, 700.0, 260.0);
+	const float Yaw = 20.0f;
+	const float FOV = 82.0f;
+	const float Targets[] = { 0.0f, 0.25f, 0.50f, 0.75f, 0.90f };
+
+	SkyPoses.Reset();
+	for (const float Target : Targets)
+	{
+		// Find max pitch with SkyFraction <= Target (SkyFraction grows with pitch at this vantage point).
+		float Lo = -85.0f;
+		float Hi = 85.0f;
+		for (int32 Iter = 0; Iter < 14; ++Iter)
+		{
+			const float Mid = 0.5f * (Lo + Hi);
+			if (EstimateSkyFraction(Loc, FRotator(Mid, Yaw, 0.0f), FOV, 64, 30) <= Target + 0.002f)
+			{
+				Lo = Mid;
+			}
+			else
+			{
+				Hi = Mid;
+			}
+		}
+
+		FSkyPose& Pose = SkyPoses.AddDefaulted_GetRef();
+		Pose.Tag = FString::Printf(TEXT("S%02d"), FMath::RoundToInt(Target * 100.0f));
+		Pose.TargetFraction = Target;
+		Pose.Location = Loc;
+		Pose.Rotation = FRotator(Lo, Yaw, 0.0f);
+		Pose.MeasuredFraction = EstimateSkyFraction(Loc, Pose.Rotation, FOV, 192, 88);
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== SKYCULL_POSE %s target=%.2f measured=%.4f loc=(%.0f,%.0f,%.0f) rot=(P=%.3f,Y=%.1f) fov=%.0f ==="),
+			*Pose.Tag, Pose.TargetFraction, Pose.MeasuredFraction, Loc.X, Loc.Y, Loc.Z, Pose.Rotation.Pitch, Pose.Rotation.Yaw, FOV);
+	}
+}
+
+void ABrickGITestHarness::BuildSkyCullABSequence()
+{
+	BenchSteps.Reset();
+
+	auto AddTimed = [this](const FString& Name, float Seconds, TFunction<void()> Action)
+	{
+		FBenchStep& Step = BenchSteps.AddDefaulted_GetRef();
+		Step.Name = Name;
+		Step.WaitFrames = 1;
+		Step.WaitSeconds = Seconds;
+		Step.Action = MoveTemp(Action);
+	};
+
+	// C0 = standalone BrickGIComposite (reference), C1 = merged into LightingAndFog without depth test, C2 = merged + Early-Z sky cull.
+	struct FCfg { const TCHAR* Tag; int32 TileComposite; int32 SkyCull; };
+	static const FCfg Cfgs[] = { { TEXT("C0_Tile0"), 0, 0 }, { TEXT("C1_Tile1Cull0"), 1, 0 }, { TEXT("C2_Tile1Cull1"), 1, 1 } };
+
+	// -BrickGIUsePackagedConfig: keep whatever GI optimization switches the package was built with (ECVF_SetByCode
+	// overrides ini values, so the test must not touch them). Only Enable/DebugView/Radiosity are still driven here.
+	const bool bUsePackaged = FParse::Param(FCommandLine::Get(), TEXT("BrickGIUsePackagedConfig"));
+	auto ApplyCfg = [this, bUsePackaged](const FCfg& Cfg)
+	{
+		if (!bUsePackaged)
+		{
+			SetCVarInt(TEXT("r.BrickGI.TileComposite"), Cfg.TileComposite);
+			SetCVarInt(TEXT("r.BrickGI.CompositeSkyCull"), Cfg.SkyCull);
+		}
+	};
+
+	constexpr int32 NumPoses = 5;
+	constexpr float GapSeconds = 0.4f;     // r.BrickGI.Enable=0 -> no BrickGI encoders -> unambiguous segment boundary in the trace
+	constexpr float SettleSeconds = 1.5f;
+	constexpr float MeasureSeconds = 3.0f;
+
+	AddTimed(TEXT("SkyCull_Warmup"), 6.0f, [this, bUsePackaged]()
+	{
+		// Opt2 + FP16 steady-state config (spec-007 section 8.3 / 8.5).
+		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		if (!bUsePackaged)
+		{
+			SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+			SetCVarInt(TEXT("r.BrickGI.HalfRes"), 1);
+			SetCVarInt(TEXT("r.BrickGI.HwVoxelize"), 1);
+			SetCVarInt(TEXT("r.BrickGI.L1SH"), 0);
+			SetCVarInt(TEXT("r.BrickGI.Octa"), 0);
+			SetCVarInt(TEXT("r.BrickGI.AdaptiveProbes"), 0);
+			SetCVarInt(TEXT("r.BrickGI.HalfProbeRays"), 1);
+			SetCVarInt(TEXT("r.BrickGI.LightingUpdateInterval"), 2);
+			SetCVarInt(TEXT("r.BrickGI.TileComposite"), 1);
+			SetCVarInt(TEXT("r.BrickGI.CompositeSkyCull"), 1);
+		}
+		UE_LOG(LogBrickGIBench, Display, TEXT("SkyCull warmup: packaged GI config = %d"), bUsePackaged ? 1 : 0);
+		SolveSkyPoses();
+		if (SkyPoses.Num() > 0)
+		{
+			ConfigureCamera(SkyPoses[0].Location, SkyPoses[0].Rotation, 82.0f);
+		}
+		ExecCmd(TEXT("BrickGI.DumpStats"));
+	});
+
+	// Measurement loop: per pose, 2 reps with forward/reverse config order to cancel DVFS drift.
+	int32 SegmentIndex = 0;
+	for (int32 PoseIdx = 0; PoseIdx < NumPoses; ++PoseIdx)
+	{
+		for (int32 Rep = 0; Rep < 2; ++Rep)
+		{
+			for (int32 k = 0; k < 3; ++k)
+			{
+				const FCfg& Cfg = Cfgs[Rep == 0 ? k : 2 - k];
+				const int32 Seg = SegmentIndex++;
+				AddTimed(FString::Printf(TEXT("SkyCull_Gap_%02d"), Seg), GapSeconds, [this, PoseIdx, Cfg, ApplyCfg]()
+				{
+					SetCVarInt(TEXT("r.BrickGI.Enable"), 0);
+					if (SkyPoses.IsValidIndex(PoseIdx))
+					{
+						ConfigureCamera(SkyPoses[PoseIdx].Location, SkyPoses[PoseIdx].Rotation, 82.0f);
+					}
+					ApplyCfg(Cfg);
+				});
+				AddTimed(FString::Printf(TEXT("SkyCull_Settle_%02d"), Seg), SettleSeconds, [this]()
+				{
+					SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+				});
+				AddTimed(FString::Printf(TEXT("SkyCull_Measure_%02d"), Seg), MeasureSeconds, [this, PoseIdx, Rep, Cfg, Seg]()
+				{
+					const FSkyPose* Pose = SkyPoses.IsValidIndex(PoseIdx) ? &SkyPoses[PoseIdx] : nullptr;
+					UE_LOG(LogBrickGIBench, Display, TEXT("=== SKYCULL_SEGMENT seg=%02d pose=%s sky=%.4f cfg=%s rep=%d t=%.3f ==="),
+						Seg, Pose ? *Pose->Tag : TEXT("?"), Pose ? Pose->MeasuredFraction : -1.0f, Cfg.Tag, Rep, FPlatformTime::Seconds());
+				});
+			}
+		}
+	}
+
+	// Image-consistency tail (screenshots kept out of the timed segments to avoid readback hitches in the trace).
+	// Skipped entirely with -BrickGINoScreenshot so trace-only runs stay short and never touch the readback path.
+	const bool bCaptureShots = !FParse::Param(FCommandLine::Get(), TEXT("BrickGINoScreenshot"));
+	for (int32 PoseIdx = 0; bCaptureShots && PoseIdx < NumPoses; ++PoseIdx)
+	{
+		for (const FCfg& Cfg : Cfgs)
+		{
+			AddTimed(FString::Printf(TEXT("SkyCull_ShotPrep_%d_%s"), PoseIdx, Cfg.Tag), 1.2f, [this, PoseIdx, Cfg, ApplyCfg]()
+			{
+				SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+				if (SkyPoses.IsValidIndex(PoseIdx))
+				{
+					ConfigureCamera(SkyPoses[PoseIdx].Location, SkyPoses[PoseIdx].Rotation, 82.0f);
+				}
+				ApplyCfg(Cfg);
+			});
+			AddTimed(FString::Printf(TEXT("SkyCull_Shot_%d_%s"), PoseIdx, Cfg.Tag), 0.3f, [this, PoseIdx, Cfg]()
+			{
+				const FString Tag = SkyPoses.IsValidIndex(PoseIdx) ? SkyPoses[PoseIdx].Tag : FString::Printf(TEXT("P%d"), PoseIdx);
+				RequestBenchScreenshot(FString::Printf(TEXT("SkyCull_%s_%s"), *Tag, Cfg.Tag));
+			});
+		}
+
+		// Indirect-only (DebugView=1) capture: the most sensitive view for radiosity convergence, used to bound the
+		// quality cost of r.BrickGI.AdaptiveLightingInterval (camera has been static at this pose for ~4.5 s here).
+		AddTimed(FString::Printf(TEXT("SkyCull_IndirPrep_%d"), PoseIdx), 1.2f, [this]()
+		{
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 1);
+		});
+		AddTimed(FString::Printf(TEXT("SkyCull_IndirShot_%d"), PoseIdx), 0.3f, [this, PoseIdx]()
+		{
+			const FString Tag = SkyPoses.IsValidIndex(PoseIdx) ? SkyPoses[PoseIdx].Tag : FString::Printf(TEXT("P%d"), PoseIdx);
+			RequestBenchScreenshot(FString::Printf(TEXT("SkyCull_%s_Indirect"), *Tag));
+		});
+		AddTimed(FString::Printf(TEXT("SkyCull_IndirDone_%d"), PoseIdx), 0.2f, [this]()
+		{
+			SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		});
+	}
+
+	AddTimed(TEXT("SkyCull_Exit"), 0.5f, [this, bUsePackaged]()
+	{
+		if (!bUsePackaged)
+		{
+			SetCVarInt(TEXT("r.BrickGI.TileComposite"), 0);
+		}
+		ExecCmd(TEXT("BrickGI.DumpStats"));
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_SKYCULL_COMPLETE (%s) ==="), *FeatureLevelTag);
+		FPlatformMisc::RequestExit(false);
+	});
+}
+
+void ABrickGITestHarness::SetZone1SpotsVisible(bool bVisible)
+{
+	int32 Count = 0;
+	for (TActorIterator<ASpotLight> It(GetWorld()); It; ++It)
+	{
+		ASpotLight* Spot = *It;
+		if (Spot && Spot->GetLightComponent() &&
+			FVector::DistSquared(Spot->GetActorLocation(), FVector(80.0, 0.0, 290.0)) < FMath::Square(300.0))
+		{
+			Spot->GetLightComponent()->SetVisibility(bVisible);
+			++Count;
+		}
+	}
+	UE_LOG(LogBrickGIBench, Display, TEXT("Zone1 spot lights visible=%d (count=%d)"), bVisible ? 1 : 0, Count);
+}
+
+void ABrickGITestHarness::SetSunVisible(bool bVisible)
+{
+	int32 Count = 0;
+	for (TActorIterator<ADirectionalLight> It(GetWorld()); It; ++It)
+	{
+		if (*It && (*It)->GetLightComponent())
+		{
+			(*It)->GetLightComponent()->SetVisibility(bVisible);
+			++Count;
+		}
+	}
+	UE_LOG(LogBrickGIBench, Display, TEXT("Sun visible=%d (count=%d)"), bVisible ? 1 : 0, Count);
+}
+
+void ABrickGITestHarness::BuildAdaptiveDynSequence()
+{
+	BenchSteps.Reset();
+
+	auto AddFrames = [this](const FString& Name, int32 Frames, TFunction<void()> Action)
+	{
+		FBenchStep& Step = BenchSteps.AddDefaulted_GetRef();
+		Step.Name = Name;
+		Step.WaitFrames = FMath::Max(1, Frames);
+		Step.Action = MoveTemp(Action);
+	};
+
+	// Frame-based schedule (platform frame rate independent). Captures relative to the change frame.
+	static const int32 CaptureFrames[] = { 10, 20, 40, 60, 90, 120, 160, 200, 260, 340, 440, 560, 720, 900, 1100, 1400 };
+	constexpr int32 SettleFrames = 900;
+	constexpr int32 FinalFrame = 2000; // late enough that even a 3x-stretched interval has converged
+
+	AddFrames(TEXT("Dyn_Warmup"), 30, [this]()
+	{
+		// Same steady-state config as -BrickGISkyCullTest (spec-007 Opt2 + FP16); only Adaptive* differ per run.
+		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), 1);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+		SetCVarInt(TEXT("r.BrickGI.HalfRes"), 1);
+		SetCVarInt(TEXT("r.BrickGI.HwVoxelize"), 1);
+		SetCVarInt(TEXT("r.BrickGI.L1SH"), 0);
+		SetCVarInt(TEXT("r.BrickGI.Octa"), 0);
+		SetCVarInt(TEXT("r.BrickGI.AdaptiveProbes"), 0);
+		SetCVarInt(TEXT("r.BrickGI.HalfProbeRays"), 1);
+		SetCVarInt(TEXT("r.BrickGI.LightingUpdateInterval"), 2);
+		SetCVarInt(TEXT("r.BrickGI.TileComposite"), 0);
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 1);
+		ConfigureCamera(FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), 82.0f);
+	});
+
+	struct FScenario
+	{
+		const TCHAR* Tag;
+		FVector CamLoc;
+		FRotator CamRot;
+		TFunction<void()> Change;
+	};
+	TArray<FScenario> Scenarios;
+	Scenarios.Add({ TEXT("LightOff"), FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), [this]() { SetZone1SpotsVisible(false); } });
+	Scenarios.Add({ TEXT("LightOn"),  FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), [this]() { SetZone1SpotsVisible(true); } });
+	Scenarios.Add({ TEXT("SunOff"),   FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), [this]() { SetSunVisible(false); } });
+	Scenarios.Add({ TEXT("SunOn"),    FVector(-320, 0, 195), FRotator(-6.0f, 0.0f, 0.0f), [this]() { SetSunVisible(true); } });
+	Scenarios.Add({ TEXT("WallMove"), FVector(1100, 0, 185), FRotator(-7.0f, 0.0f, 0.0f), [this]()
+	{
+		if (DynamicColorWallComp)
+		{
+			DynamicColorWallComp->SetWorldLocation(FVector(1400 + 40, 240, 180));
+		}
+		UE_LOG(LogBrickGIBench, Display, TEXT("Zone3 dynamic wall moved (valid=%d)"), DynamicColorWallComp ? 1 : 0);
+	} });
+
+	for (const FScenario& Sc : Scenarios)
+	{
+		const FString Tag = Sc.Tag;
+		const FVector Loc = Sc.CamLoc;
+		const FRotator Rot = Sc.CamRot;
+		AddFrames(FString::Printf(TEXT("Dyn_%s_Settle"), *Tag), SettleFrames, [this, Loc, Rot]()
+		{
+			ConfigureCamera(Loc, Rot, 82.0f);
+		});
+		AddFrames(FString::Printf(TEXT("Dyn_%s_Pre"), *Tag), 1, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("Dyn_%s_pre"), *Tag));
+		});
+		// Change fires on frame 0 of this step; the step lasts CaptureFrames[0] frames.
+		TFunction<void()> Change = Sc.Change;
+		AddFrames(FString::Printf(TEXT("Dyn_%s_Change"), *Tag), CaptureFrames[0], [this, Tag, Change]()
+		{
+			UE_LOG(LogBrickGIBench, Display, TEXT("=== ADAPTDYN_CHANGE %s frame=%llu ==="), *Tag, GFrameCounter);
+			Change();
+		});
+		for (int32 i = 0; i < UE_ARRAY_COUNT(CaptureFrames); ++i)
+		{
+			const int32 F = CaptureFrames[i];
+			const int32 Next = (i + 1 < UE_ARRAY_COUNT(CaptureFrames)) ? CaptureFrames[i + 1] : FinalFrame;
+			AddFrames(FString::Printf(TEXT("Dyn_%s_f%03d"), *Tag, F), Next - F, [this, Tag, F]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Dyn_%s_f%04d"), *Tag, F));
+			});
+		}
+		AddFrames(FString::Printf(TEXT("Dyn_%s_Final"), *Tag), 2, [this, Tag]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("Dyn_%s_final"), *Tag));
+		});
+	}
+
+	AddFrames(TEXT("Dyn_Exit"), 10, [this]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_ADAPTDYN_COMPLETE (%s) ==="), *FeatureLevelTag);
+		FPlatformMisc::RequestExit(false);
+	});
+}
+
 void ABrickGITestHarness::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
@@ -1888,10 +2278,19 @@ void ABrickGITestHarness::Tick(float DeltaSeconds)
 		}
 	}
 
+	const FBenchStep& Step = BenchSteps[CurrentStepIndex];
 	StepFrameCounter++;
-	if (StepFrameCounter >= BenchSteps[CurrentStepIndex].WaitFrames)
+	if (StepFrameCounter > 1)
+	{
+		StepElapsedSeconds += DeltaSeconds;
+	}
+	const bool bStepDone = (Step.WaitSeconds > 0.0f)
+		? (StepFrameCounter > 1 && StepElapsedSeconds >= Step.WaitSeconds)
+		: (StepFrameCounter >= Step.WaitFrames);
+	if (bStepDone)
 	{
 		CurrentStepIndex++;
 		StepFrameCounter = 0;
+		StepElapsedSeconds = 0.0f;
 	}
 }
