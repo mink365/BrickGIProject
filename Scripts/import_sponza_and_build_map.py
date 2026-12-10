@@ -9,7 +9,8 @@ import os
 import unreal
 
 
-GLTF_PATH = r"f:\Workspace\GeminiTest\BrickGIProject\RawAssets\glTF-Sample-Assets\Models\Sponza\glTF\Sponza.gltf"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GLTF_PATH = os.path.join(REPO_ROOT, "RawAssets", "glTF-Sample-Assets", "Models", "Sponza", "glTF", "Sponza.gltf")
 DEST_CONTENT_PATH = "/Game/Sponza"
 MAP_PATH = "/Game/Maps/L_Sponza_BrickGI"
 
