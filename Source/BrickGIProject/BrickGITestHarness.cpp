@@ -1,4 +1,5 @@
 #include "BrickGITestHarness.h"
+#include "BrickGIDebugShowcase.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "Components/DirectionalLightComponent.h"
@@ -98,6 +99,38 @@ void ABrickGITestHarness::BeginPlay()
 		UE_LOG(LogBrickGIBench, Display, TEXT("Detected persistent L_BrickGI_Test level actors; skipping procedural duplication."));
 	}
 
+	// -BrickGIHide=<label substring>: hide matching level actors (lights are also made non-visible) for ablation tests.
+	// Also re-applied by the jitter sequence after the showcase switched test cases (it re-enables the lights).
+	ApplyHideOverride();
+
+	// Diagnostic overrides for the level's lights: -BrickGISunScale=<multiplier> rescales the DirectionalLight,
+	// -BrickGINoSky zeroes the SkyLight intensity.
+	{
+		float SunScale = 1.0f;
+		const bool bScaleSun = FParse::Value(FCommandLine::Get(), TEXT("BrickGISunScale="), SunScale);
+		const bool bNoSky = FParse::Param(FCommandLine::Get(), TEXT("BrickGINoSky"));
+		if (bScaleSun || bNoSky)
+		{
+			for (TActorIterator<ALight> It(GetWorld()); It; ++It)
+			{
+				if (UDirectionalLightComponent* Dir = Cast<UDirectionalLightComponent>(It->GetLightComponent()))
+				{
+					if (bScaleSun)
+					{
+						Dir->SetIntensity(Dir->Intensity * SunScale);
+					}
+				}
+				else if (USkyLightComponent* SkyComp = Cast<USkyLightComponent>(It->GetLightComponent()))
+				{
+					if (bNoSky)
+					{
+						SkyComp->SetIntensity(0.0f);
+					}
+				}
+			}
+		}
+	}
+
 	const bool bABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIABTest"));
 	const bool bBrixelABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIBrixelABTest"));
 	const bool bOctaABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIOctaABTest"));
@@ -107,10 +140,22 @@ void ABrickGITestHarness::BeginPlay()
 	const bool bHwVoxABTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIHwVoxABTest"));
 	const bool bSkyCullTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGISkyCullTest"));
 	const bool bAdaptiveDynTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIAdaptiveDynTest"));
-	bBenchEnabled = bABTest || bBrixelABTest || bOctaABTest || bOctaOptABTest || bAdaptiveABTest || bSponzaTest || bHwVoxABTest || bSkyCullTest || bAdaptiveDynTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
+	const bool bHemiProbe = FParse::Param(FCommandLine::Get(), TEXT("BrickGIHemiProbe"));
+	const bool bJitterTest = FParse::Param(FCommandLine::Get(), TEXT("BrickGIJitterTest"));
+	bBenchEnabled = bJitterTest || bHemiProbe || bABTest || bBrixelABTest || bOctaABTest || bOctaOptABTest || bAdaptiveABTest || bSponzaTest || bHwVoxABTest || bSkyCullTest || bAdaptiveDynTest || FParse::Param(FCommandLine::Get(), TEXT("BrickGIBench"));
 	if (bBenchEnabled)
 	{
-		if (bAdaptiveDynTest)
+		if (bJitterTest)
+		{
+			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_Jitter"), FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
+		else if (bHemiProbe)
+		{
+			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_HemiProbe"), FeatureLevelTag);
+			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
+		}
+		else if (bAdaptiveDynTest)
 		{
 			BenchOutputDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("BrickGI_AdaptiveDyn"), FeatureLevelTag);
 			IFileManager::Get().MakeDirectory(*BenchOutputDir, true);
@@ -185,7 +230,15 @@ void ABrickGITestHarness::BeginPlay()
 		UE_LOG(LogBrickGIBench, Display, TEXT("BrickGI Automated %s ENABLED (%s). Output: %s"),
 			bSkyCullTest ? TEXT("Composite Sky-Cull A/B Test") : bAdaptiveDynTest ? TEXT("Adaptive Lighting Dynamic Convergence Test") : bHwVoxABTest ? TEXT("Spec 006 3-Axis HW Voxelizer A/B Test") : (bSponzaTest ? TEXT("Crytek Sponza GI Test") : (bAdaptiveABTest ? TEXT("Spec 005 Adaptive Probes A/B Test") : (bOctaOptABTest ? TEXT("Octa Lumen-Opt (SH3+Stochastic) A/B Test") : (bOctaABTest ? TEXT("Octa Direction-Level Probe A/B Test") : (bBrixelABTest ? TEXT("Brixelizer L1SH+HalfRes A/B Test") : (bABTest ? TEXT("VoxelRT A/B Test") : TEXT("Benchmark"))))))),
 			*FeatureLevelTag, *BenchOutputDir);
-		if (bAdaptiveDynTest)
+		if (bJitterTest)
+		{
+			BuildJitterSequence();
+		}
+		else if (bHemiProbe)
+		{
+			BuildHemiProbeSequence();
+		}
+		else if (bAdaptiveDynTest)
 		{
 			BuildAdaptiveDynSequence();
 		}
@@ -449,8 +502,44 @@ void ABrickGITestHarness::ConfigureCamera(const FVector& Location, const FRotato
 	}
 }
 
+void ABrickGITestHarness::ApplyHideOverride()
+{
+	FString HideStr;
+	if (!FParse::Value(FCommandLine::Get(), TEXT("BrickGIHide="), HideStr) || HideStr.IsEmpty())
+	{
+		return;
+	}
+	FString Labels;
+	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+	{
+		AActor* Actor = *It;
+		if (!Actor || Actor == this || !Actor->GetActorLabel().Contains(HideStr))
+		{
+			continue;
+		}
+		TInlineComponentArray<ULightComponentBase*> LightComps;
+		Actor->GetComponents(LightComps);
+		for (ULightComponentBase* LightComp : LightComps)
+		{
+			if (LightComp)
+			{
+				LightComp->SetVisibility(false);
+			}
+		}
+		Actor->SetActorHiddenInGame(true);
+		Labels += Actor->GetActorLabel() + TEXT(" ");
+	}
+	UE_LOG(LogBrickGIBench, Display, TEXT("BrickGIHide '%s' hid: %s"), *HideStr, *Labels);
+}
+
 void ABrickGITestHarness::SetCVarInt(const TCHAR* Name, int32 Value)
 {
+	// -BrickGIOff: the benchmark steps normally (re-)enable BrickGI; with this switch they leave it disabled so the
+	// same captures can measure another GI renderer (Lumen, path tracer) on its own.
+	if (Value != 0 && FCString::Strcmp(Name, TEXT("r.BrickGI.Enable")) == 0 && FParse::Param(FCommandLine::Get(), TEXT("BrickGIOff")))
+	{
+		return;
+	}
 	if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
 	{
 		Var->Set(Value, ECVF_SetByCode);
@@ -488,9 +577,176 @@ void ABrickGITestHarness::RequestBenchScreenshot(const FString& Name)
 	{
 		return;
 	}
+	// -BrickGIHdrShots: linear HDR (.exr) captures instead of tonemapped 8-bit PNG, for absolute intensity comparisons.
+	if (FParse::Param(FCommandLine::Get(), TEXT("BrickGIHdrShots")))
+	{
+		const FString HdrPath = FPaths::Combine(BenchOutputDir, Name + TEXT(".exr"));
+		FScreenshotRequest::RequestScreenshot(HdrPath, false, false, /*bHdrScreenshot*/ true);
+		UE_LOG(LogBrickGIBench, Display, TEXT("Requested HDR screenshot: %s"), *HdrPath);
+		return;
+	}
 	const FString FullPath = FPaths::Combine(BenchOutputDir, Name + TEXT(".png"));
 	FScreenshotRequest::RequestScreenshot(FullPath, false, false);
 	UE_LOG(LogBrickGIBench, Display, TEXT("Requested screenshot: %s"), *FullPath);
+}
+
+// Ground-truth incoming-light capture: from sample points in Zone 1, shoot the six faces of a cube with a
+// 90-degree FOV (run with a square resolution, e.g. -ResX=512 -ResY=512, and -BrickGIHdrShots for linear EXR).
+// Offline, E = sum(L * max(0, n.d) * dOmega) over the six faces gives the true cosine-weighted irradiance
+// seen from that point, independent of any GI algorithm.
+void ABrickGITestHarness::BuildHemiProbeSequence()
+{
+	BenchSteps.Reset();
+
+	auto AddStep = [this](const FString& Name, int32 WaitFrames, TFunction<void()> Action)
+	{
+		BenchSteps.Add({ Name, WaitFrames, MoveTemp(Action) });
+	};
+
+	struct FHemiPoint
+	{
+		const TCHAR* Tag;
+		FVector Location;
+	};
+	const FHemiPoint Points[] = {
+		{ TEXT("Wall"), FVector(395.0, 0.0, 250.0) },    // Zone 1 back wall, 5 cm in front of its inner face (x = 400)
+		{ TEXT("Ceiling"), FVector(400.0, 0.0, 445.0) },  // Zone 1 ceiling, 5 cm below its inner face (z = 450)
+	};
+	const FRotator FaceRotations[6] = {
+		FRotator(0.0f, 0.0f, 0.0f), FRotator(0.0f, 180.0f, 0.0f), FRotator(0.0f, 90.0f, 0.0f),
+		FRotator(0.0f, -90.0f, 0.0f), FRotator(90.0f, 0.0f, 0.0f), FRotator(-90.0f, 0.0f, 0.0f) };
+
+	// -BrickGIHemiDirect: force direct-only scene lighting (first-bounce ground truth). Otherwise the renderer
+	// configuration given on the command line (-dpcvars) is kept, so the same probe also measures the incoming
+	// light of a scene already lit by Lumen or BrickGI. -BrickGIHemiWarmup=N sets the settle time in frames.
+	int32 HemiWarmupFrames = 40;
+	FParse::Value(FCommandLine::Get(), TEXT("BrickGIHemiWarmup="), HemiWarmupFrames);
+
+	// -BrickGIJitterCam=x,y,z,pitch,yaw,roll,fov also works here: place the bench camera so that
+	// -BrickGIHemiPixel=u,v (0..1 from the top-left) can pick a surface point visible from it.
+	FString HemiCamSpec;
+	TArray<FString> HemiCamParts;
+	if (FParse::Value(FCommandLine::Get(), TEXT("BrickGIJitterCam="), HemiCamSpec, /*bShouldStopOnSeparator*/ false) && HemiCamSpec.ParseIntoArrayWS(HemiCamParts, TEXT(",")) >= 7)
+	{
+		AddStep(TEXT("Hemi_Camera"), 2, [this, HemiCamParts]()
+		{
+			ConfigureCamera(
+				FVector(FCString::Atof(*HemiCamParts[0]), FCString::Atof(*HemiCamParts[1]), FCString::Atof(*HemiCamParts[2])),
+				FRotator(FCString::Atof(*HemiCamParts[3]), FCString::Atof(*HemiCamParts[4]), FCString::Atof(*HemiCamParts[5])),
+				FCString::Atof(*HemiCamParts[6]));
+		});
+	}
+
+	FVector2D HemiPixel(-1.0, -1.0);
+	FString HemiPixelSpec;
+	TArray<FString> HemiPixelParts;
+	if (FParse::Value(FCommandLine::Get(), TEXT("BrickGIHemiPixel="), HemiPixelSpec, /*bShouldStopOnSeparator*/ false) && HemiPixelSpec.ParseIntoArrayWS(HemiPixelParts, TEXT(",")) >= 2)
+	{
+		HemiPixel = FVector2D(FCString::Atof(*HemiPixelParts[0]), FCString::Atof(*HemiPixelParts[1]));
+	}
+	const bool bHasHemiPixel = HemiPixel.X >= 0.0 && HemiPixel.Y >= 0.0;
+
+	AddStep(TEXT("Hemi_Warmup"), FMath::Max(1, HemiWarmupFrames), [this]()
+	{
+		if (FParse::Param(FCommandLine::Get(), TEXT("BrickGIHemiDirect")))
+		{
+			SetCVarInt(TEXT("r.BrickGI.Enable"), 0);
+			SetCVarInt(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+		}
+	});
+
+	// With a picked pixel the camera must still be on -BrickGIJitterCam when the pick traces its ray,
+	// so the built-in Zone 1 points are skipped in that case.
+	if (!bHasHemiPixel)
+	for (const FHemiPoint& P : Points)
+	{
+		for (int32 f = 0; f < 6; ++f)
+		{
+			AddStep(FString::Printf(TEXT("Hemi_%s_%d"), P.Tag, f), 4, [this, P, f, FaceRotations]()
+			{
+				ConfigureCamera(P.Location, FaceRotations[f], 90.0f);
+				const FRotationMatrix M(FaceRotations[f]);
+				const FVector Fwd = M.GetUnitAxis(EAxis::X);
+				const FVector Right = M.GetUnitAxis(EAxis::Y);
+				const FVector Up = M.GetUnitAxis(EAxis::Z);
+				UE_LOG(LogBrickGIBench, Display, TEXT("HEMI_AXES %s %d fwd=%.4f,%.4f,%.4f right=%.4f,%.4f,%.4f up=%.4f,%.4f,%.4f"),
+					P.Tag, f, Fwd.X, Fwd.Y, Fwd.Z, Right.X, Right.Y, Right.Z, Up.X, Up.Y, Up.Z);
+			});
+			AddStep(FString::Printf(TEXT("Hemi_%s_%d_Cap"), P.Tag, f), 4, [this, P, f]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Hemi_%s_%d"), P.Tag, f));
+			});
+		}
+	}
+
+	if (bHasHemiPixel)
+	{
+		AddStep(TEXT("Hemi_Pick"), 4, [this, HemiPixel]()
+		{
+			APlayerController* PC = UGameplayStatics::GetPlayerController(GetWorld(), 0);
+			APlayerCameraManager* CamMgr = PC ? PC->PlayerCameraManager : nullptr;
+			if (!CamMgr)
+			{
+				return;
+			}
+			const FVector CamLoc = CamMgr->GetCameraLocation();
+			const FRotator CamRot = CamMgr->GetCameraRotation();
+			const FRotationMatrix M(CamRot);
+			const float TanHalf = FMath::Tan(FMath::DegreesToRadians(CamMgr->GetFOVAngle() * 0.5f));
+			// Square probe viewport (use -ResX=512 -ResY=512): horizontal and vertical half-angles are equal.
+			const float X = (HemiPixel.X * 2.0 - 1.0) * TanHalf;
+			const float Y = (1.0 - HemiPixel.Y * 2.0) * TanHalf;
+			const FVector Dir = (M.GetUnitAxis(EAxis::X) + M.GetUnitAxis(EAxis::Y) * X + M.GetUnitAxis(EAxis::Z) * Y).GetSafeNormal();
+
+			FHitResult Hit;
+			FCollisionQueryParams Query(SCENE_QUERY_STAT(BrickGIHemiPick), false);
+			// The camera can sit inside a collision volume: step the ray start forward until it leaves it.
+			for (float StartOffset = 0.0f; StartOffset <= 300.0f; StartOffset += 20.0f)
+			{
+				const FVector Start = CamLoc + Dir * StartOffset;
+				Hit = FHitResult();
+				GetWorld()->LineTraceSingleByChannel(Hit, Start, CamLoc + Dir * 100000.0f, ECC_Visibility, Query);
+				if (Hit.bBlockingHit && Hit.Distance > 5.0f)
+				{
+					break;
+				}
+				Hit.bBlockingHit = false;
+			}
+			if (!Hit.bBlockingHit)
+			{
+				UE_LOG(LogBrickGIBench, Display, TEXT("HEMI_PICK missed."));
+				return;
+			}
+			HemiPickNormal = Hit.ImpactNormal;
+			HemiPickLoc = Hit.ImpactPoint + Hit.ImpactNormal * 5.0;
+			UE_LOG(LogBrickGIBench, Display, TEXT("HEMI_PICK loc=%.1f,%.1f,%.1f normal=%.4f,%.4f,%.4f distance=%.1f"),
+				Hit.ImpactPoint.X, Hit.ImpactPoint.Y, Hit.ImpactPoint.Z, Hit.ImpactNormal.X, Hit.ImpactNormal.Y, Hit.ImpactNormal.Z, Hit.Distance);
+		});
+
+		for (int32 f = 0; f < 6; ++f)
+		{
+			AddStep(FString::Printf(TEXT("Hemi_Pick_%d"), f), 4, [this, f, FaceRotations]()
+			{
+				ConfigureCamera(HemiPickLoc, FaceRotations[f], 90.0f);
+				const FRotationMatrix M(FaceRotations[f]);
+				const FVector Fwd = M.GetUnitAxis(EAxis::X);
+				const FVector Right = M.GetUnitAxis(EAxis::Y);
+				const FVector Up = M.GetUnitAxis(EAxis::Z);
+				UE_LOG(LogBrickGIBench, Display, TEXT("HEMI_AXES Pick %d fwd=%.4f,%.4f,%.4f right=%.4f,%.4f,%.4f up=%.4f,%.4f,%.4f"),
+					f, Fwd.X, Fwd.Y, Fwd.Z, Right.X, Right.Y, Right.Z, Up.X, Up.Y, Up.Z);
+			});
+			AddStep(FString::Printf(TEXT("Hemi_Pick_%d_Cap"), f), 4, [this, f]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Hemi_Pick_%d"), f));
+			});
+		}
+	}
+
+	AddStep(TEXT("Hemi_Finish"), 6, [this]()
+	{
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_HEMI_PROBE_COMPLETE (%s) ==="), *FeatureLevelTag);
+		FPlatformMisc::RequestExit(false);
+	});
 }
 
 void ABrickGITestHarness::BuildBenchmarkSequence()
@@ -1422,6 +1678,134 @@ void ABrickGITestHarness::BuildAdaptiveABSequence()
 	{
 		SetCVarInt(TEXT("r.BrickGI.AdaptiveProbes"), 0);
 		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_ADAPTIVE_AB_COMPLETE (%s) ==="), *FeatureLevelTag);
+		FPlatformMisc::RequestExit(false);
+	});
+}
+
+// Temporal-stability capture for the Sponza showcase test cases: -BrickGIJitterTest -BrickGITestCase=N
+// (-BrickGIJitterWarmup=frames, -BrickGIJitterFrames=count, -BrickGIJitterView=r.BrickGI.DebugView).
+// Switches the showcase to test case N, parks the camera on that case's camera, lets radiosity settle, then shoots
+// one HDR frame per step with the camera static so frame-to-frame variance can be measured offline.
+void ABrickGITestHarness::BuildJitterSequence()
+{
+	BenchSteps.Reset();
+
+	auto AddStep = [this](const FString& Name, int32 WaitFrames, TFunction<void()> Action)
+	{
+		BenchSteps.Add({ Name, WaitFrames, MoveTemp(Action) });
+	};
+
+	int32 TestCase = 1;
+	FParse::Value(FCommandLine::Get(), TEXT("BrickGITestCase="), TestCase);
+	int32 WarmupFrames = 600;
+	FParse::Value(FCommandLine::Get(), TEXT("BrickGIJitterWarmup="), WarmupFrames);
+	int32 CaptureFrames = 24;
+	FParse::Value(FCommandLine::Get(), TEXT("BrickGIJitterFrames="), CaptureFrames);
+	int32 DebugView = 1;
+	FParse::Value(FCommandLine::Get(), TEXT("BrickGIJitterView="), DebugView);
+	// -BrickGIJitterIndirect=<x>: override r.BrickGI.IndirectIntensity after the showcase applied its per-case value
+	// (use 1 for the physically computed result). -BrickGIJitterLightBricks=<n>: steady-state LightingBricksPerFrame.
+	float IndirectIntensity = 0.0f;
+	const bool bOverrideIndirect = FParse::Value(FCommandLine::Get(), TEXT("BrickGIJitterIndirect="), IndirectIntensity) && IndirectIntensity > 0.0f;
+	int32 LightBricks = 32;
+	FParse::Value(FCommandLine::Get(), TEXT("BrickGIJitterLightBricks="), LightBricks);
+	// -BrickGIJitterSky=<x>: override r.BrickGI.SkyIntensity after the showcase applied its per-case value.
+	float SkyIntensity = 0.0f;
+	const bool bOverrideSky = FParse::Value(FCommandLine::Get(), TEXT("BrickGIJitterSky="), SkyIntensity) && SkyIntensity > 0.0f;
+	// -BrickGIJitterRadiosity=0/1: applied after the setup step, which otherwise always enables radiosity.
+	int32 Radiosity = 1;
+	FParse::Value(FCommandLine::Get(), TEXT("BrickGIJitterRadiosity="), Radiosity);
+
+	static const FName CaseCamTags[] = {
+		NAME_None, FName(TEXT("Cam_Case_EmissiveMaterials")), FName(TEXT("Cam_Case_AreaLight")),
+		FName(TEXT("Cam_Case_TeaserDragon")), FName(TEXT("Cam_Case_TeaserTrio")) };
+	const FName CamTag = CaseCamTags[FMath::Clamp(TestCase, 0, 4)];
+
+	// -BrickGIJitterCam=x,y,z,pitch,yaw,roll,fov (world cm / degrees): explicit camera, overriding the case camera.
+	FString CamSpec;
+	TArray<FString> CamParts;
+	const bool bCustomCam = FParse::Value(FCommandLine::Get(), TEXT("BrickGIJitterCam="), CamSpec, /*bShouldStopOnSeparator*/ false) && CamSpec.ParseIntoArrayWS(CamParts, TEXT(",")) >= 7;
+
+	AddStep(TEXT("Jit_Setup"), 2, [this, TestCase, CamTag, bOverrideIndirect, IndirectIntensity, LightBricks, bCustomCam, CamParts, bOverrideSky, SkyIntensity, Radiosity]()
+	{
+		for (TActorIterator<ABrickGIDebugShowcase> It(GetWorld()); It; ++It)
+		{
+			It->SetTestCase(TestCase);
+			UE_LOG(LogBrickGIBench, Display, TEXT("Jitter test: showcase test case %d."), TestCase);
+		}
+		ApplyHideOverride();
+		if (bOverrideSky)
+		{
+			SetCVarFloat(TEXT("r.BrickGI.SkyIntensity"), SkyIntensity);
+			UE_LOG(LogBrickGIBench, Display, TEXT("Jitter test: r.BrickGI.SkyIntensity overridden to %.2f."), SkyIntensity);
+		}
+		if (bOverrideIndirect)
+		{
+			SetCVarFloat(TEXT("r.BrickGI.IndirectIntensity"), IndirectIntensity);
+			UE_LOG(LogBrickGIBench, Display, TEXT("Jitter test: r.BrickGI.IndirectIntensity overridden to %.2f."), IndirectIntensity);
+		}
+
+		FVector CamLoc(-950.0, 0.0, 220.0);
+		FRotator CamRot(-4.0f, 0.0f, 0.0f);
+		float CamFOV = 78.0f;
+		if (!CamTag.IsNone())
+		{
+			for (TActorIterator<ACameraActor> It(GetWorld()); It; ++It)
+			{
+				if (It->Tags.Contains(CamTag))
+				{
+					CamLoc = It->GetActorLocation();
+					CamRot = It->GetActorRotation();
+					if (UCameraComponent* CamComp = It->GetCameraComponent())
+					{
+						CamFOV = CamComp->FieldOfView;
+					}
+					break;
+				}
+			}
+		}
+		if (bCustomCam)
+		{
+			CamLoc = FVector(FCString::Atof(*CamParts[0]), FCString::Atof(*CamParts[1]), FCString::Atof(*CamParts[2]));
+			CamRot = FRotator(FCString::Atof(*CamParts[3]), FCString::Atof(*CamParts[4]), FCString::Atof(*CamParts[5]));
+			CamFOV = FCString::Atof(*CamParts[6]);
+		}
+		UE_LOG(LogBrickGIBench, Display, TEXT("Jitter test camera: loc=(%.0f, %.0f, %.0f) rot=(%.1f, %.1f, %.1f) fov=%.1f"), CamLoc.X, CamLoc.Y, CamLoc.Z, CamRot.Pitch, CamRot.Yaw, CamRot.Roll, CamFOV);
+		ConfigureCamera(CamLoc, CamRot, CamFOV);
+
+		SetCVarInt(TEXT("r.BrickGI.Enable"), 1);
+		SetCVarInt(TEXT("r.BrickGI.Radiosity"), Radiosity);
+		SetCVarInt(TEXT("r.BrickGI.QuarterRate"), 1);
+		SetCVarFloat(TEXT("r.BrickGI.VoxelSizeCm"), 25.0f);
+		SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 64);
+		SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), FMath::Max(96, LightBricks));
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), 0);
+		UE_LOG(LogBrickGIBench, Display, TEXT("Jitter test: radiosity=%d"), Radiosity);
+	});
+
+	AddStep(TEXT("Jit_Warmup"), FMath::Max(1, WarmupFrames), [this, LightBricks]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.BricksPerFrame"), 15);
+		SetCVarInt(TEXT("r.BrickGI.LightingBricksPerFrame"), LightBricks);
+	});
+
+	AddStep(TEXT("Jit_View"), 30, [this, DebugView]()
+	{
+		SetCVarInt(TEXT("r.BrickGI.DebugView"), DebugView);
+		ExecCmd(TEXT("BrickGI.DumpStats"));
+	});
+
+	for (int32 i = 0; i < FMath::Max(1, CaptureFrames); ++i)
+	{
+		AddStep(FString::Printf(TEXT("Jit_Cap_%03d"), i), 2, [this, i]()
+		{
+			RequestBenchScreenshot(FString::Printf(TEXT("Jit_%03d"), i));
+		});
+	}
+
+	AddStep(TEXT("Jit_Finish"), 6, [this]()
+	{
+		UE_LOG(LogBrickGIBench, Display, TEXT("=== BRICKGI_JITTER_COMPLETE (%s) ==="), *FeatureLevelTag);
 		FPlatformMisc::RequestExit(false);
 	});
 }

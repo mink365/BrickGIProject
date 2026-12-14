@@ -57,6 +57,9 @@ private:
 	void SolveSkyPoses();
 	void BuildSkyCullABSequence();
 	void BuildAdaptiveDynSequence();
+	void BuildHemiProbeSequence();
+	void BuildJitterSequence();
+	void ApplyHideOverride();
 	void SetZone1SpotsVisible(bool bVisible);
 	void SetSunVisible(bool bVisible);
 	void BuildBenchmarkSequence();
@@ -104,5 +107,9 @@ private:
 	int32 CamMotionFrame = 0;
 	float DynamicAnimTime = 0.0f;
 	FString BenchOutputDir;
+
+	// Hemisphere probe: surface point picked by a line trace through a screen pixel (-BrickGIHemiPixel=u,v).
+	FVector HemiPickLoc = FVector::ZeroVector;
+	FVector HemiPickNormal = FVector::ForwardVector;
 	FString FeatureLevelTag;
 };
