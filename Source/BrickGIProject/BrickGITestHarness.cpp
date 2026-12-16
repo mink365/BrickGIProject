@@ -109,23 +109,23 @@ void ABrickGITestHarness::BeginPlay()
 		float SunScale = 1.0f;
 		const bool bScaleSun = FParse::Value(FCommandLine::Get(), TEXT("BrickGISunScale="), SunScale);
 		const bool bNoSky = FParse::Param(FCommandLine::Get(), TEXT("BrickGINoSky"));
-		if (bScaleSun || bNoSky)
+		if (bScaleSun)
 		{
 			for (TActorIterator<ALight> It(GetWorld()); It; ++It)
 			{
 				if (UDirectionalLightComponent* Dir = Cast<UDirectionalLightComponent>(It->GetLightComponent()))
 				{
-					if (bScaleSun)
-					{
-						Dir->SetIntensity(Dir->Intensity * SunScale);
-					}
+					Dir->SetIntensity(Dir->Intensity * SunScale);
 				}
-				else if (USkyLightComponent* SkyComp = Cast<USkyLightComponent>(It->GetLightComponent()))
+			}
+		}
+		if (bNoSky)
+		{
+			for (TActorIterator<ASkyLight> It(GetWorld()); It; ++It)
+			{
+				if (USkyLightComponent* SkyComp = It->GetLightComponent())
 				{
-					if (bNoSky)
-					{
-						SkyComp->SetIntensity(0.0f);
-					}
+					SkyComp->SetIntensity(0.0f);
 				}
 			}
 		}
@@ -513,7 +513,7 @@ void ABrickGITestHarness::ApplyHideOverride()
 	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
 	{
 		AActor* Actor = *It;
-		if (!Actor || Actor == this || !Actor->GetActorLabel().Contains(HideStr))
+		if (!Actor || Actor == this || !Actor->GetActorNameOrLabel().Contains(HideStr))
 		{
 			continue;
 		}
@@ -527,7 +527,7 @@ void ABrickGITestHarness::ApplyHideOverride()
 			}
 		}
 		Actor->SetActorHiddenInGame(true);
-		Labels += Actor->GetActorLabel() + TEXT(" ");
+		Labels += Actor->GetActorNameOrLabel() + TEXT(" ");
 	}
 	UE_LOG(LogBrickGIBench, Display, TEXT("BrickGIHide '%s' hid: %s"), *HideStr, *Labels);
 }
@@ -874,6 +874,12 @@ void ABrickGITestHarness::BuildBenchmarkSequence()
 
 	AddStep(TEXT("Z2_IndirectOnly"), 12, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 1); });
 	AddStep(TEXT("Z2_Cap_IndirectOnly"), 6, [this]() { RequestBenchScreenshot(TEXT("09_Z2_ThinWall_IndirectOnly")); });
+
+	AddStep(TEXT("Z2_Voxel6Face"), 8, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 2); });
+	AddStep(TEXT("Z2_Cap_Voxel6Face"), 5, [this]() { RequestBenchScreenshot(TEXT("09b_Z2_ThinWall_Voxel6FaceDebug")); });
+
+	AddStep(TEXT("Z2_VoxelNormals"), 8, [this]() { SetCVarInt(TEXT("r.BrickGI.DebugView"), 5); });
+	AddStep(TEXT("Z2_Cap_VoxelNormals"), 5, [this]() { RequestBenchScreenshot(TEXT("09c_Z2_ThinWall_VoxelNormals")); });
 
 	// --- ZONE 3: DYNAMIC MOVING OBJECTS + LIVE RE-VOXELIZATION PROFILE ---
 	AddStep(TEXT("Z3_BeforeMove"), 22, [this]()

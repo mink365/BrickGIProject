@@ -61,3 +61,31 @@
   ![V9 Atrium 对比](./assets/02_V9_Atrium_Ultra.png)
 - **Sponza `Case 1 Emissive`（Lumen | V8 Default | V9 Ultra 三栏大图）**：
   ![V9 Emissive SpecularGI 对比](./assets/03_V9_Emissive_SpecularGI_Compare.png)
+
+---
+
+## 3. iOS 真机测试设施与默认门控基线验证（iPhone 17 Pro Max）
+
+### 3.1 iOS 自动化分级测试设施
+
+`Scripts/rerun_sec41_ios.py` 已扩展支持 Spec 011 一键画质档位与 `ScreenTrace` 隔离对照预设（基于 `xcrun devicectl` + `xcrun xctrace` GPU Medium 频率锁定，并在每轮配置开始前自动清理旧构建残留日志，避免跨版本混算）：
+
+| 预设名 | 对应参数 | 用途 |
+| :--- | :--- | :--- |
+| **`H_NOST`** | `H` 配置 + `r.BrickGI.ScreenTrace=0` | 剥离 Spec 008 默认 `ScreenTrace=1` 开销，与 2026-12-10 基线严格同条件对比 |
+| **`T0` / `T0_75`** | `r.BrickGI.HwVoxelize=1, r.BrickGI.QualityTier=0` (`100%` / `75%`) | Mobile Low/Mid（`32 rays` + `RadRays=4` + `Interval=2` + `SpecGI=0`） |
+| **`T1`** | `r.BrickGI.HwVoxelize=1, r.BrickGI.QualityTier=1` (`100%`) | Mobile High（`64 rays` + `RadRays=8` + `Interval=1` + `SpecGI=0`） |
+| **`T2` / `T2_75`** | `r.BrickGI.HwVoxelize=1, r.BrickGI.QualityTier=2` (`100%` / `75%`) | Ultra（`64 rays` + `16-step 10m ST` + `SpecularGI=1`） |
+
+### 3.2 默认门控基线验证（2026-12-14，`b33e4fe`，`SpecularGI=0`）
+
+在 iPhone 17 Pro Max（UE 5.8.4 `SF_METAL_ES3_1_IOS`，GPU Medium 锁定 `99.7%–100.0%`）上已完成 `H` / `I` / `H32` / `I32`（`N=3`）实测，验证 Spec 011 默认关闭 `SpecularGI` 与 `ScreenTraceQuality=0` 在真机端零额外显存与耗时泄漏：
+- **总常驻 GI 显存**：`100%`（`1912×880`）为 **`21.145 MB`**，`75%`（`1434×660`）为 **`20.017 MB`**（较旧版下降 `31.3%–32.5%`）；
+- **典型移动端推荐档位 `I`（`75%`，`12B/8R`）**：静态帧 `3.03–3.06 ms`（GI `0.65–0.69 ms`），动态帧 `3.46 ms`（GI `0.83 ms`）；
+- **重负载 `I32`（`75%`，`32B/16R`）**：动态 GI `0.868 ms`（较旧版 **`-21.0%`**），完整对比数据见 `specs/010-radiosity-8lane-r16mapping-and-reactivity/experiment_report.md` 第 4 节。
+
+### 3.3 全档位真机复现命令
+
+```bash
+python3 Scripts/rerun_sec41_ios.py --configs H_NOST T0 T0_75 T1 T2 T2_75 -n 3
+```

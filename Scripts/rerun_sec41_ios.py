@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch re-run Spec 007 Section 4.1 (A–G) + latest optimized (H, I, H32, I32) on iOS.
+"""Batch re-run Spec 007 Section 4.1 (A–G), optimized (H, I, H32, I32), and Spec 011 tiers on iOS.
 
 Locks the GPU to the Medium performance state by default via an Xcode Instruments
 trace template (~/Workspace/GI/BrickGI_Metal_Med.tracetemplate), automatically
@@ -8,12 +8,11 @@ verifies Medium-state coverage per run from gpu-performance-state-intervals,
 pulls BrickGIProject.log, and generates a combined ProfileGPU summary report.
 
 Usage:
-  Scripts/rerun_sec41_ios.py                        # Run A–I (N=5 each), Medium-locked
-  Scripts/rerun_sec41_ios.py --configs H I          # Latest optimized (Light12/Rays8, matches D–G)
-  Scripts/rerun_sec41_ios.py --configs H32 I32      # Latest optimized (Light32/Rays16, plugin defaults)
-  Scripts/rerun_sec41_ios.py -n 3                   # 3 repeats per config
-  Scripts/rerun_sec41_ios.py --no-lock-medium       # Run without xctrace Medium lock
-  Scripts/rerun_sec41_ios.py --device <UDID>        # Specify iOS device UDID explicitly
+  Scripts/rerun_sec41_ios.py                                    # Run A–I (N=5 each), Medium-locked
+  Scripts/rerun_sec41_ios.py --configs H I H32 I32 -n 3         # Latest optimized (Light12/Rays8 & 32/16)
+  Scripts/rerun_sec41_ios.py --configs H_NOST T0 T0_75 T1 T2 T2_75 -n 3  # Spec 011 tiers & ScreenTrace A/B
+  Scripts/rerun_sec41_ios.py --no-lock-medium                   # Run without xctrace Medium lock
+  Scripts/rerun_sec41_ios.py --device <UDID>                    # Specify iOS device UDID explicitly
 """
 
 from __future__ import annotations
@@ -116,6 +115,36 @@ CONFIG_CVARS: dict[str, str] = {
         "r.BrickGI.HwVoxelize=1,r.BrickGI.HalfRes=1,r.BrickGI.L1SH=0,"
         "r.BrickGI.Octa=0,r.BrickGI.OctaSHConv=0,r.BrickGI.OctaStochastic=0,"
         "r.BrickGI.LightingBricksPerFrame=32,r.BrickGI.RadiosityRays=16,r.ScreenPercentage=75"
+    ),
+    "H_NOST": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.AdaptiveProbes=0,r.BrickGI.HalfProbeRays=1,"
+        "r.BrickGI.LightingUpdateInterval=2,r.BrickGI.TileComposite=0,"
+        "r.BrickGI.AdaptiveLightingInterval=3,r.BrickGI.AdaptiveChangeHoldUpdates=30,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.HalfRes=1,r.BrickGI.L1SH=0,"
+        "r.BrickGI.Octa=0,r.BrickGI.OctaSHConv=0,r.BrickGI.OctaStochastic=0,"
+        "r.BrickGI.LightingBricksPerFrame=12,r.BrickGI.RadiosityRays=8,"
+        "r.BrickGI.ScreenTrace=0,r.ScreenPercentage=100"
+    ),
+    "T0": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.QualityTier=0,r.ScreenPercentage=100"
+    ),
+    "T0_75": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.QualityTier=0,r.ScreenPercentage=75"
+    ),
+    "T1": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.QualityTier=1,r.ScreenPercentage=100"
+    ),
+    "T2": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.QualityTier=2,r.ScreenPercentage=100"
+    ),
+    "T2_75": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.QualityTier=2,r.ScreenPercentage=75"
     ),
 }
 
@@ -417,13 +446,13 @@ def write_summary(out_suffix: str, lock_medium: bool, template: pathlib.Path) ->
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Batch re-run Spec 007 Section 4.1 (A–G) + latest optimized (H, I, H32, I32) on iOS.")
+    ap = argparse.ArgumentParser(description="Batch re-run Spec 007 (A–I, H32, I32) & Spec 011 (H_NOST, T0–T2) on iOS.")
     ap.add_argument(
         "--configs",
         nargs="+",
         default=list("ABCDEFGHI"),
         choices=list(CONFIG_CVARS.keys()),
-        help="Configs to run (default: A B C D E F G H I; also supports H32 I32)",
+        help="Configs to run (default: A–I; also supports H32 I32 H_NOST T0 T0_75 T1 T2 T2_75)",
     )
     ap.add_argument("-n", "--runs", type=int, default=5, help="Repeats per config (default: 5)")
     ap.add_argument("--cooldown", type=float, default=3.0, help="Seconds to sleep between runs (default: 3)")
@@ -465,6 +494,9 @@ def main() -> None:
         for cfg in args.configs:
             out_dir = PROJECT_DIR / "Saved" / f"iPhone17ProMax_{cfg}_ProfileGPU{out_suffix}" / "repeats"
             out_dir.mkdir(parents=True, exist_ok=True)
+            for pattern in ("run*.log", "perfstate_*.xml", "xctrace_*.log", "launch_*.log"):
+                for stale in out_dir.glob(pattern):
+                    stale.unlink(missing_ok=True)
 
             extra = " -BrickGINoScreenshot" if args.lock_medium else ""
             cmdline_path.write_text(f"-BrickGIBench{extra} -dpcvars={CONFIG_CVARS[cfg]}", encoding="utf-8")
