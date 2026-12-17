@@ -98,6 +98,16 @@ CONFIG_CVARS: dict[str, str] = {
         "r.BrickGI.Octa=0,r.BrickGI.OctaSHConv=0,r.BrickGI.OctaStochastic=0,"
         "r.BrickGI.LightingBricksPerFrame=12,r.BrickGI.RadiosityRays=8,r.ScreenPercentage=75"
     ),
+    "I_LOWMEM": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.AdaptiveProbes=0,r.BrickGI.HalfProbeRays=1,"
+        "r.BrickGI.LightingUpdateInterval=2,r.BrickGI.TileComposite=0,"
+        "r.BrickGI.AdaptiveLightingInterval=3,r.BrickGI.AdaptiveChangeHoldUpdates=30,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.HalfRes=1,r.BrickGI.L1SH=0,"
+        "r.BrickGI.Octa=0,r.BrickGI.OctaSHConv=0,r.BrickGI.OctaStochastic=0,"
+        "r.BrickGI.LightingBricksPerFrame=12,r.BrickGI.RadiosityRays=8,r.ScreenPercentage=75,"
+        "r.BrickGI.PoolPreset=1"
+    ),
     "H32": (
         "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
         "r.BrickGI.AdaptiveProbes=0,r.BrickGI.HalfProbeRays=1,"
