@@ -49,7 +49,7 @@ def parse(path):
             elif name == "MobileBrickGI" and cur["gi"] is None:
                 cur["gi"] = incl
                 cur["gi_pct"] = float(pct[1]) if len(pct) >= 2 else 0.0
-            elif name == "BrickGIComposite" and cur["comp"] is None:
+            elif name.startswith("BrickGIComposite") and cur["comp"] is None:
                 cur["comp"] = incl
             elif name == "ScreenSpace AO" and cur["ssao"] is None:
                 cur["ssao"] = incl

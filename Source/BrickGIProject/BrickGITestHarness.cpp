@@ -1801,12 +1801,26 @@ void ABrickGITestHarness::BuildJitterSequence()
 		ExecCmd(TEXT("BrickGI.DumpStats"));
 	});
 
-	for (int32 i = 0; i < FMath::Max(1, CaptureFrames); ++i)
+	if (FParse::Param(FCommandLine::Get(), TEXT("BrickGIJitterProfile")))
 	{
-		AddStep(FString::Printf(TEXT("Jit_Cap_%03d"), i), 2, [this, i]()
+		for (int32 p = 0; p < 3; ++p)
 		{
-			RequestBenchScreenshot(FString::Printf(TEXT("Jit_%03d"), i));
-		});
+			AddStep(FString::Printf(TEXT("Jit_Prof_%02d"), p), 8, [this]()
+			{
+				ExecCmd(TEXT("ProfileGPU"));
+			});
+		}
+	}
+
+	if (!FParse::Param(FCommandLine::Get(), TEXT("BrickGINoScreenshot")))
+	{
+		for (int32 i = 0; i < FMath::Max(1, CaptureFrames); ++i)
+		{
+			AddStep(FString::Printf(TEXT("Jit_Cap_%03d"), i), 2, [this, i]()
+			{
+				RequestBenchScreenshot(FString::Printf(TEXT("Jit_%03d"), i));
+			});
+		}
 	}
 
 	AddStep(TEXT("Jit_Finish"), 6, [this]()
