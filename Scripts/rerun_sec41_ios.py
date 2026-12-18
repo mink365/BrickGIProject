@@ -259,6 +259,56 @@ CONFIG_CVARS: dict[str, str] = {
         "r.BrickGI.LightingBricksPerFrame=12,r.BrickGI.RadiosityRays=8,r.ScreenPercentage=75,"
         "r.BrickGI.PoolPreset=1"
     ),
+    "N8_I_P6": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.NeuralProbe=1,r.BrickGI.ProbeRayCount=8,r.BrickGI.NeuralKPCN=1,"
+        "r.BrickGI.NeuralGuidedSampling=1,r.BrickGI.ReclaimVisFacePages=1,"
+        "r.BrickGI.SpecularGI=0,r.BrickGI.AdaptiveProbes=0,"
+        "r.BrickGI.LightingUpdateInterval=2,r.BrickGI.TileComposite=0,"
+        "r.BrickGI.AdaptiveLightingInterval=3,r.BrickGI.AdaptiveChangeHoldUpdates=30,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.HalfRes=1,"
+        "r.BrickGI.LightingBricksPerFrame=12,r.BrickGI.RadiosityRays=8,r.ScreenPercentage=75"
+    ),
+    "N16_I_P6": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.NeuralProbe=1,r.BrickGI.ProbeRayCount=16,r.BrickGI.NeuralKPCN=1,"
+        "r.BrickGI.NeuralGuidedSampling=1,r.BrickGI.ReclaimVisFacePages=1,"
+        "r.BrickGI.SpecularGI=0,r.BrickGI.AdaptiveProbes=0,"
+        "r.BrickGI.LightingUpdateInterval=2,r.BrickGI.TileComposite=0,"
+        "r.BrickGI.AdaptiveLightingInterval=3,r.BrickGI.AdaptiveChangeHoldUpdates=30,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.HalfRes=1,"
+        "r.BrickGI.LightingBricksPerFrame=12,r.BrickGI.RadiosityRays=8,r.ScreenPercentage=75"
+    ),
+    "N16S_I_P6": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.NeuralProbe=1,r.BrickGI.ProbeRayCount=16,r.BrickGI.NeuralKPCN=1,"
+        "r.BrickGI.NeuralGuidedSampling=1,r.BrickGI.ReclaimVisFacePages=1,"
+        "r.BrickGI.SpecularGI=1,r.BrickGI.NeuralSpecular=1,r.BrickGI.SpecularMaxRoughness=0.65,"
+        "r.BrickGI.AdaptiveProbes=0,r.BrickGI.LightingUpdateInterval=2,r.BrickGI.TileComposite=0,"
+        "r.BrickGI.AdaptiveLightingInterval=3,r.BrickGI.AdaptiveChangeHoldUpdates=30,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.HalfRes=1,"
+        "r.BrickGI.LightingBricksPerFrame=12,r.BrickGI.RadiosityRays=8,r.ScreenPercentage=75"
+    ),
+    "N8_H_P6": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.NeuralProbe=1,r.BrickGI.ProbeRayCount=8,r.BrickGI.NeuralKPCN=1,"
+        "r.BrickGI.NeuralGuidedSampling=1,r.BrickGI.ReclaimVisFacePages=1,"
+        "r.BrickGI.SpecularGI=0,r.BrickGI.AdaptiveProbes=0,"
+        "r.BrickGI.LightingUpdateInterval=2,r.BrickGI.TileComposite=0,"
+        "r.BrickGI.AdaptiveLightingInterval=3,r.BrickGI.AdaptiveChangeHoldUpdates=30,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.HalfRes=1,"
+        "r.BrickGI.LightingBricksPerFrame=12,r.BrickGI.RadiosityRays=8,r.ScreenPercentage=100"
+    ),
+    "N16S_H_P6": (
+        "r.VSync=0,rhi.SyncInterval=0,t.MaxFPS=120,"
+        "r.BrickGI.NeuralProbe=1,r.BrickGI.ProbeRayCount=16,r.BrickGI.NeuralKPCN=1,"
+        "r.BrickGI.NeuralGuidedSampling=1,r.BrickGI.ReclaimVisFacePages=1,"
+        "r.BrickGI.SpecularGI=1,r.BrickGI.NeuralSpecular=1,r.BrickGI.SpecularMaxRoughness=0.65,"
+        "r.BrickGI.AdaptiveProbes=0,r.BrickGI.LightingUpdateInterval=2,r.BrickGI.TileComposite=0,"
+        "r.BrickGI.AdaptiveLightingInterval=3,r.BrickGI.AdaptiveChangeHoldUpdates=30,"
+        "r.BrickGI.HwVoxelize=1,r.BrickGI.HalfRes=1,"
+        "r.BrickGI.LightingBricksPerFrame=12,r.BrickGI.RadiosityRays=8,r.ScreenPercentage=100"
+    ),
 }
 
 

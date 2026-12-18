@@ -76,6 +76,10 @@ def parse_sponza_log(log_path: pathlib.Path) -> dict[str, float | int | str]:
 
     vram_m = re.search(r"Screen Probe History\s*:\s*([\d.]+)\s*MB", txt)
     probe_mb = float(vram_m.group(1)) if vram_m else 0.0
+    bricks_m = re.search(r"Active Bricks:\s*(\d+)\s*/\s*(\d+)\s*\|\s*VisFace Pages:\s*(\d+)\s*/\s*(\d+)\s*\|\s*Pending Queue:\s*(\d+)", txt)
+    active_bricks = int(bricks_m.group(1)) if bricks_m else -1
+    alloc_pages = int(bricks_m.group(3)) if bricks_m else -1
+    pending_q = int(bricks_m.group(5)) if bricks_m else -1
     return {
         "complete": int(complete),
         "ensures": ensures,
@@ -83,6 +87,9 @@ def parse_sponza_log(log_path: pathlib.Path) -> dict[str, float | int | str]:
         "comp_ms": st.median(comp_vals) if comp_vals else -1.0,
         "base_ms": st.median(base_vals) if base_vals else -1.0,
         "probe_mb": probe_mb,
+        "active_bricks": active_bricks,
+        "alloc_pages": alloc_pages,
+        "pending_q": pending_q,
         "samples": len(gi_vals),
     }
 
@@ -94,6 +101,7 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=180)
     ap.add_argument("--time-limit", type=int, default=30)
     ap.add_argument("--device", default="")
+    ap.add_argument("--tag", default="", help="Optional output tag suffix (e.g. Pack6) to avoid overwriting previous runs")
     ap.add_argument("--capture-shot", action="store_true", help="Also capture 1 real iPhone PNG (without xctrace)")
     args = ap.parse_args()
 
@@ -102,10 +110,11 @@ def main() -> None:
     template = r41.DEFAULT_TEMPLATE
     print(f"Target iOS Device: {label} ({devicectl_id} / {xctrace_id})", flush=True)
 
+    tag_sfx = f"_{args.tag}" if args.tag else ""
     summary_rows = []
     for cfg in args.configs:
         cvars = SPONZA_CONFIGS[cfg]
-        out_dir = PROJECT_DIR / "Saved" / f"iPhone17ProMax_{cfg}_Med" / "repeats"
+        out_dir = PROJECT_DIR / "Saved" / f"iPhone17ProMax_{cfg}{tag_sfx}_Med" / "repeats"
         out_dir.mkdir(parents=True, exist_ok=True)
 
         cmdline = (
@@ -163,7 +172,7 @@ def main() -> None:
             run_log = out_dir / f"run{idx}.log"
             r41.copy_from_device(env, devicectl_id, r41.REMOTE_LOG, run_log)
             s = parse_sponza_log(run_log)
-            print(f"  Result: complete={s['complete']} ensures={s['ensures']} Base={s['base_ms']:.3f} GI={s['gi_ms']:.3f} Comp={s['comp_ms']:.3f} Total={s['gi_ms']+s['comp_ms']:.3f}ms ProbeMB={s['probe_mb']:.3f}", flush=True)
+            print(f"  Result: complete={s['complete']} ensures={s['ensures']} Base={s['base_ms']:.3f} GI={s['gi_ms']:.3f} Comp={s['comp_ms']:.3f} Total={s['gi_ms']+s['comp_ms']:.3f}ms ProbeMB={s['probe_mb']:.3f} Bricks={s['active_bricks']} Pages={s['alloc_pages']} Pending={s['pending_q']}", flush=True)
             run_stats.append(s)
 
         valid = [s for s in run_stats if s["gi_ms"] >= 0 and s["comp_ms"] >= 0]
@@ -174,18 +183,20 @@ def main() -> None:
             tot_med = gi_med + comp_med
             ens_sum = sum(s["ensures"] for s in run_stats)
             probe_mb = valid[0]["probe_mb"]
+            bricks_info = f"{valid[0]['active_bricks']} / {valid[0]['alloc_pages']}p (Q={valid[0]['pending_q']})" if valid[0]["active_bricks"] >= 0 else "-"
             med_rng = f"{min(med_pcts):.1f}–{max(med_pcts):.1f}%" if med_pcts else "?"
-            summary_rows.append((cfg, len(valid), ens_sum, med_rng, probe_mb, base_med, gi_med, comp_med, tot_med))
+            summary_rows.append((cfg, len(valid), ens_sum, med_rng, probe_mb, bricks_info, base_med, gi_med, comp_med, tot_med))
 
-    out_md = PROJECT_DIR / "Saved" / "spec0125_sponza_ios_Med_summary.md"
+    out_name = f"pack6_sponza_ios_Med_summary{tag_sfx}.md" if args.tag else "spec0125_sponza_ios_Med_summary.md"
+    out_md = PROJECT_DIR / "Saved" / out_name
     lines = [
-        f"# Spec 012.5 Sponza Case 4 Active Glossy/Mirror iPhone 17 Pro Max Benchmark ({dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
+        f"# Sponza Case 4 Active Glossy/Mirror iPhone 17 Pro Max Benchmark{tag_sfx} ({dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
         "",
-        "| Config | N | Ens | Med Lock | Probe VRAM | BasePass | GI Compute | Composite | **Total GI** |",
-        "| :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Config | N | Ens | Med Lock | Probe VRAM | Bricks / Pages | BasePass | GI Compute | Composite | **Total GI** |",
+        "| :--- | :---: | :---: | :---: | ---: | :---: | ---: | ---: | ---: | ---: |",
     ]
-    for cfg, n, ens, mr, pmb, bm, gm, cm, tm in summary_rows:
-        lines.append(f"| `{cfg}` | {n} | {ens} | {mr} | {pmb:.3f} MB | {bm:.3f} ms | {gm:.3f} ms | {cm:.3f} ms | **{tm:.3f} ms** |")
+    for cfg, n, ens, mr, pmb, bi, bm, gm, cm, tm in summary_rows:
+        lines.append(f"| `{cfg}` | {n} | {ens} | {mr} | {pmb:.3f} MB | {bi} | {bm:.3f} ms | {gm:.3f} ms | {cm:.3f} ms | **{tm:.3f} ms** |")
     out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n" + "\n".join(lines), flush=True)
     print(f"\nSaved summary: {out_md}", flush=True)
